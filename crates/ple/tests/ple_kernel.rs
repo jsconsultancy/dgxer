@@ -15,21 +15,19 @@ use dgx_gpu::{Context, DeviceBuffer, Function, HostBuffer, LaunchConfig, Module,
 use dgx_kernels::{FATBIN, names};
 use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_ple::table::{DirectBuf, bf16_to_f32};
-use dgx_ple::{CONTEXT_LEN, NgramHasher, PleTable, ROW_BYTES};
+use dgx_ple::{CONTEXT_LEN, NgramHasher, PleTable, RowFormat};
 
 const H: usize = dgx_shapes::HIDDEN;
 const C: usize = dgx_shapes::HC * H;
 const LAYER: &str = "model.language_model.layers.1.ple.";
 const EPS: f32 = 1e-6;
-/// Bytes of one e8 token in the gather buffer (kernels/ple.cu TOKEN_BYTES): NGRAM_HEADS rows of
-/// PLE_ROW_BYTES. 2560 at Qwen3.8 (FP8), 4096 at Qwen4 (BF16).
+/// Bytes of the largest e8 token of a build in the gather buffer (kernels/ple.cu TOKEN_BYTES): NGRAM_HEADS rows
+/// of PLE_ROW_BYTES. 2560 at Qwen3.8 (FP8), 4096 at Qwen4 (BF16). A Qwen4 token of FP8 rows has 2048.
 const TOKEN_BYTES: usize = dgx_shapes::NGRAM_HEADS * dgx_shapes::PLE_ROW_BYTES;
-/// Threads of `ple_gather`: one uint4 each, 160 at Qwen3.8, 256 at Qwen4.
-const GATHER_THREADS: u32 = (TOKEN_BYTES / 16) as u32;
 /// Threads of `ple_kv`: T_PLE_KV_WARPS warps, 17 x 32 at Qwen3.8, 14 x 32 at Qwen4.
 const KV_THREADS: u32 = dgx_shapes::T_PLE_KV_WARPS as u32 * 32;
 /// Shared-memory stride of one e8 token in `ple_kv` (ple.cu E8_STRIDE = H + 64: 2624 at Qwen3.8). The
-/// Qwen4 BF16 kernel stages nothing in shared memory, so 0.
+/// Qwen4 kernels stage nothing in shared memory, so 0.
 const E8_STRIDE: usize = if dgx_shapes::PLE_BF16 { 0 } else { H + 64 };
 
 struct Arr {
@@ -109,11 +107,11 @@ fn fp8_to_f32(b: u8) -> f32 {
 }
 
 /// A PLE key or value projection as BF16 [N][K], the form `kv_weights::tile` takes. Qwen3.8 stores it as
-/// BF16. Qwen4 stores FP8 with a BF16 scale per output channel; the BF16 weight is then bf16(fp8 x scale),
-/// the one rounding the host tile adds (PACK-PLAN 2b; QWEN4-PENDING until the engine's Qwen4 tile source
-/// is built; the NumPy reference does the same, reference_common/ckpt.py Dense.bf16_tile_f32).
+/// BF16, and so does NVIDIA's Qwen4. Other Qwen4 files store FP8 with a BF16 scale per output channel; the BF16
+/// weight is then bf16(fp8 x scale), the one rounding the host tile adds (the NumPy reference does the same,
+/// reference_common/ckpt.py Dense.bf16_tile_f32).
 fn read_kv_weight(idx: &CheckpointIndex, name: &str) -> Vec<u16> {
-    if !dgx_shapes::IS_QWEN4 {
+    if !dgx_shapes::IS_QWEN4 || idx.get(&format!("{name}_scale")).is_none() {
         return read_bf16(idx, name);
     }
     let t = idx.get(name).unwrap_or_else(|| panic!("missing {name}"));
@@ -154,6 +152,7 @@ struct Env {
     k: Kernels,
     w: Weights,
     idx: CheckpointIndex,
+    table: PleTable,
     fx: Fixture,
 }
 
@@ -161,9 +160,21 @@ fn setup() -> Env {
     let ctx = Context::new(0).unwrap();
     let module = Module::load(&ctx, FATBIN).unwrap();
     let f = |n| module.function(n).unwrap();
+    let idx = CheckpointIndex::open(&default_checkpoint_dir().expect("checkpoint")).unwrap();
+    let table = PleTable::open(&idx).unwrap();
+    let fx = Fixture::load();
+    // The engine's choice: the Qwen4 build has a gather and a projection of its own for FP8 rows.
+    let (gather, kv) = match table.format {
+        RowFormat::Fp8 { scale_bf16 } => {
+            assert_eq!(scale_bf16, fx.scale_bf16, "the reference was made from a table with another scale");
+            if dgx_shapes::IS_QWEN4 { (names::PLE_GATHER_F8, names::PLE_KV_F8) } else { (names::PLE_GATHER, names::PLE_KV) }
+        }
+        RowFormat::Bf16 => (names::PLE_GATHER, names::PLE_KV),
+        RowFormat::Nvfp4 { .. } => panic!("this test's reference has FP8 or BF16 rows"),
+    };
     let k = Kernels {
-        gather: f(names::PLE_GATHER),
-        kv: f(names::PLE_KV),
+        gather: f(gather),
+        kv: f(kv),
         gate: f(names::PLE_GATE),
         conv: f(names::PLE_CONV),
         commit: f(names::PLE_COMMIT),
@@ -171,7 +182,6 @@ fn setup() -> Env {
     if E8_STRIDE > 0 {
         k.kv.set_max_dynamic_shared_mem((4 * 8 * E8_STRIDE) as u32).unwrap();
     }
-    let idx = CheckpointIndex::open(&default_checkpoint_dir().expect("checkpoint")).unwrap();
     let w = Weights {
         kv_tiled: upload(
             &ctx,
@@ -186,7 +196,7 @@ fn setup() -> Env {
         conv: upload(&ctx, &read_bf16(&idx, &format!("{LAYER}conv1d.weight"))),
     };
     let stream = Stream::new(&ctx).unwrap();
-    Env { ctx, stream, k, w, idx, fx: Fixture::load() }
+    Env { ctx, stream, k, w, idx, table, fx }
 }
 
 /// Per-case device inputs and scratch.
@@ -233,10 +243,10 @@ fn case(env: &Env, name: &str) -> Case {
 
     // A pinned cache with room for 4x the distinct rows; slot = a fixed
     // scramble of the row's first-use order, so slots are neither dense nor sorted.
-    let table = PleTable::open(&env.idx).unwrap();
+    let slot_bytes = env.table.format.slot_bytes();
     let mut slot_of: HashMap<i64, u32> = HashMap::new();
     let n_slots = (want_ids.len() * 4) as u32;
-    let mut cache = HostBuffer::<u8>::alloc_zeroed(ctx, n_slots as usize * ROW_BYTES).unwrap();
+    let mut cache = HostBuffer::<u8>::alloc_zeroed(ctx, n_slots as usize * slot_bytes).unwrap();
     let mut buf = DirectBuf::new();
     let mut slots = Vec::with_capacity(want_ids.len());
     for &id in &want_ids {
@@ -247,8 +257,8 @@ fn case(env: &Env, name: &str) -> Case {
     let mut seen = std::collections::HashSet::new();
     for (&id, &slot) in &slot_of {
         assert!(seen.insert(slot), "slot collision; pick another scramble");
-        let row = table.read_row_direct(id as u64, &mut buf).unwrap();
-        cache.as_mut_slice()[slot as usize * ROW_BYTES..][..ROW_BYTES].copy_from_slice(&row);
+        let row = env.table.read_row_direct(id as u64, &mut buf).unwrap();
+        cache.as_mut_slice()[slot as usize * slot_bytes..][..slot_bytes].copy_from_slice(&row[..slot_bytes]);
     }
     let cache_ptr = cache.device_ptr();
 
@@ -281,10 +291,12 @@ impl Env {
         let (cache, slots, e8) = (c.cache_ptr, c.slots.device_ptr(), c.e8.device_ptr());
         let (w, key, value) = (self.w.kv_tiled.device_ptr(), c.key.device_ptr(), c.value.device_ptr());
         let rows = c.rows;
+        // One uint4 a thread.
+        let gather_threads = (dgx_shapes::NGRAM_HEADS * self.table.format.slot_bytes() / 16) as u32;
         let mut kv_cfg = LaunchConfig::linear(48, KV_THREADS).with_pdl(true);
         kv_cfg.shared_mem_bytes = rows.div_ceil(8) * 8 * E8_STRIDE as u32;
         unsafe {
-            self.stream.launch(&self.k.gather, &LaunchConfig::linear(rows, GATHER_THREADS), &mut args![cache, slots, e8]).unwrap();
+            self.stream.launch(&self.k.gather, &LaunchConfig::linear(rows, gather_threads), &mut args![cache, slots, e8]).unwrap();
             // Qwen4 builds take a row-scale pointer last (kernels/shapes.cuh DGX_RS_PARAM); 0 = none.
             dgx_gpu::launch_plus!(self.stream, &self.k.kv, &kv_cfg, dgx_shapes::IS_QWEN4, 0u64; e8, scale, w, key, value, rows).unwrap();
         }

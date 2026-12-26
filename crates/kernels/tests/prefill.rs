@@ -21,6 +21,9 @@ use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args, sys};
 use dgx_kernels::{FATBIN, dense, names, prefill as pf};
 use dgx_model::CheckpointIndex;
 
+const H: usize = dgx_shapes::HIDDEN;
+const I: usize = dgx_shapes::INTER;
+const RANK: usize = dgx_shapes::RANK;
 const MS: [usize; 4] = [64, 512, 2048, 8192];
 
 /// The row counts under test: MS up to DGX_TEST_MAX_M (tools/sanitize.sh sets
@@ -117,13 +120,13 @@ fn gen_act(seed: u32, m: usize, k: usize, base: f32) -> Vec<u16> {
     out
 }
 
-/// BF16 residual [m][10240]: 4 streams with bases 1, 4, 12, 40.
+/// BF16 residual [m][XW]: 4 streams with bases 1, 4, 12, 40.
 fn residual(seed: u32, m: usize) -> Vec<u16> {
-    let parts: Vec<Vec<u16>> = [1.0f32, 4.0, 12.0, 40.0].iter().enumerate().map(|(s, &b)| gen_act(seed + s as u32, m, 2560, b)).collect();
-    let mut out = vec![0u16; m * 10240];
+    let parts: Vec<Vec<u16>> = [1.0f32, 4.0, 12.0, 40.0].iter().enumerate().map(|(s, &b)| gen_act(seed + s as u32, m, dgx_shapes::HIDDEN, b)).collect();
+    let mut out = vec![0u16; m * dgx_shapes::XW];
     for r in 0..m {
         for s in 0..4 {
-            out[r * 10240 + s * 2560..r * 10240 + (s + 1) * 2560].copy_from_slice(&parts[s][r * 2560..(r + 1) * 2560]);
+            out[r * dgx_shapes::XW + s * dgx_shapes::HIDDEN..r * dgx_shapes::XW + (s + 1) * dgx_shapes::HIDDEN].copy_from_slice(&parts[s][r * dgx_shapes::HIDDEN..(r + 1) * dgx_shapes::HIDDEN]);
         }
     }
     out
@@ -358,7 +361,7 @@ fn pf_proj_out_matches_reference_and_decode() {
     let yref = fx["proj_out.y"].f32s();
     let p = pack(&e, &[&format!("{L}layers.0.linear_attn.out_proj.weight")]);
     let k = p.k;
-    const W: usize = 10240;
+    const W: usize = dgx_shapes::XW;
     let f = function(&e, names::PF_PROJ_OUT);
     let fdec = e.module.function(names::GEMV_PROJ_OUT[2]).unwrap();
     let bmap = unsafe { pf::weight_map(p.w.device_ptr(), p.strips, k, 32).unwrap() };
@@ -389,12 +392,12 @@ fn pf_proj_out_matches_reference_and_decode() {
         // apart, times the gate <= 2) + 2e-4 x the RMS of y.
         for &r in &rows {
             let i = rows_all.iter().position(|&x| x == r).unwrap();
-            let yr = &yref[i * 2560..(i + 1) * 2560];
+            let yr = &yref[i * H..(i + 1) * H];
             let atol = 2e-4 * rms(yr);
             for j in 0..W {
                 let (g, w) = (bf(got[r * W + j]), bf(want[i * W + j]));
                 let ulp = f32::from_bits(((w.abs().max(f32::MIN_POSITIVE).to_bits() >> 23) - 7) << 23);
-                let tol = ulp + yr[j % 2560].abs() / 64.0 + atol;
+                let tol = ulp + yr[j % H].abs() / 64.0 + atol;
                 assert!((g - w).abs() <= tol, "proj_out M={m} row {r} col {j}: got {g}, want {w}, tol {tol}");
             }
             let row = got[r * W..(r + 1) * W].to_vec();
@@ -442,7 +445,7 @@ fn hc_case(tag: &str, prefix: &str, seed: u32, inject: bool) {
     let pd = pack(&e, &down.iter().map(String::as_str).collect::<Vec<_>>());
     let pu = pack(&e, &[&format!("{prefix}input_mix_weight_up.weight")]);
     let norm = upload(&e.ctx, &read_all(&e, &format!("{prefix}hc_norm.weight")));
-    const W: usize = 10240;
+    const W: usize = dgx_shapes::XW;
     let fnq = e.module.function(names::PF_HC_NORM_QUANT).unwrap();
     let fdown = function(&e, names::PF_HC_DOWN);
     let fup = function(&e, names::PF_HC_UP);
@@ -451,7 +454,7 @@ fn hc_case(tag: &str, prefix: &str, seed: u32, inject: bool) {
     let fdec = e.module.function(names::HC_PRE[2]).unwrap();
     fdec.set_max_dynamic_shared_mem(dense::HC_PRE_SMEM_BYTES).unwrap();
     let dmap = unsafe { pf::weight_map(pd.w.device_ptr(), pd.strips, W, 32).unwrap() };
-    let umap = unsafe { pf::weight_map(pu.w.device_ptr(), pu.strips, 320, 8).unwrap() };
+    let umap = unsafe { pf::weight_map(pu.w.device_ptr(), pu.strips, RANK, 8).unwrap() };
     let mut seen: HashMap<usize, Vec<u16>> = HashMap::new();
     for m in ms() {
         let x = residual(seed, m);
@@ -459,36 +462,36 @@ fn hc_case(tag: &str, prefix: &str, seed: u32, inject: bool) {
         let q = zeros::<u8>(&e.ctx, m * W);
         let sx = zeros::<f32>(&e.ctx, pf::sx_floats(m, W));
         let rr = zeros::<f32>(&e.ctx, m * 4);
-        let act = zeros::<u16>(&e.ctx, m * 320);
+        let act = zeros::<u16>(&e.ctx, m * RANK);
         let inj = zeros::<u16>(&e.ctx, m * 4);
-        let bi = zeros::<u16>(&e.ctx, m * 2560);
+        let bi = zeros::<u16>(&e.ctx, m * H);
         let (xp, ldx, mm, np, eps, qp, sp, lds, rp) =
             (xd.device_ptr(), W as i32, m as i32, norm.device_ptr(), 1e-6f32, q.device_ptr(), sx.device_ptr(), pf::ldsx(m) as i32, rr.device_ptr());
         unsafe {
             e.stream.launch(&fnq, &LaunchConfig::linear(m as u32, pf::HC_NORM_THREADS), &mut args![xp, ldx, mm, np, eps, qp, sp, lds, rp]).unwrap();
             let amap = pf::act_map(q.device_ptr(), m, W).unwrap();
             let (wt, ldw, ss, ap, lda, ip, band) =
-                (pd.swt.device_ptr(), pf::ldsw(pd.strips) as i32, pd.strips as i32, act.device_ptr(), 320i32, inj.device_ptr(), pf::BAND);
+                (pd.swt.device_ptr(), pf::ldsw(pd.strips) as i32, pd.strips as i32, act.device_ptr(), RANK as i32, inj.device_ptr(), pf::BAND);
             e.stream
                 .launch(&fdown, &gemm_cfg(pf::gemm_grid(m, pf::n_tiles(pd.strips))), &mut args![amap, dmap, sp, lds, mm, wt, ldw, ss, ap, lda, ip, band])
                 .unwrap();
         }
-        let (qa, sxa) = quantise(&e, &act, 320, m, 320);
+        let (qa, sxa) = quantise(&e, &act, RANK, m, RANK);
         unsafe {
-            let amap = pf::act_map_rows(qa.device_ptr(), m, 320, pf::UP_TILE_M as u32).unwrap();
+            let amap = pf::act_map_rows(qa.device_ptr(), m, RANK, pf::UP_TILE_M as u32).unwrap();
             let (sp2, lds2, wt, ldw, bp, ldb, band) =
-                (sxa.device_ptr(), pf::ldsx(m) as i32, pu.swt.device_ptr(), pf::ldsw(pu.strips) as i32, bi.device_ptr(), 2560i32, pf::BAND);
+                (sxa.device_ptr(), pf::ldsx(m) as i32, pu.swt.device_ptr(), pf::ldsw(pu.strips) as i32, bi.device_ptr(), H as i32, pf::BAND);
             e.stream
                 .launch(&fup, &up_cfg(pf::up_grid(m)),
                         &mut args![amap, umap, sp2, lds2, mm, wt, ldw, xp, ldx, rp, np, bp, ldb, band])
                 .unwrap();
         }
         // Experimental variant: the mix takes xn from its FP8 copy.
-        let biq = zeros::<u16>(&e.ctx, m * 2560);
+        let biq = zeros::<u16>(&e.ctx, m * H);
         unsafe {
-            let amap = pf::act_map_rows(qa.device_ptr(), m, 320, pf::UP_TILE_M as u32).unwrap();
+            let amap = pf::act_map_rows(qa.device_ptr(), m, RANK, pf::UP_TILE_M as u32).unwrap();
             let (sp2, lds2, wt, ldw, qxp, sxp, bp, ldb, band) = (sxa.device_ptr(), pf::ldsx(m) as i32, pu.swt.device_ptr(),
-                pf::ldsw(pu.strips) as i32, q.device_ptr(), sx.device_ptr(), biq.device_ptr(), 2560i32, pf::BAND);
+                pf::ldsw(pu.strips) as i32, q.device_ptr(), sx.device_ptr(), biq.device_ptr(), H as i32, pf::BAND);
             e.stream
                 .launch(&fupq, &up_cfg(pf::up_grid(m)),
                         &mut args![amap, umap, sp2, lds2, mm, wt, ldw, qxp, sxp, bp, ldb, band])
@@ -505,20 +508,20 @@ fn hc_case(tag: &str, prefix: &str, seed: u32, inject: bool) {
         let (mut qbad, mut qworst) = (0usize, 0f32);
         for &r in &rows {
             let i = rows_all.iter().position(|&x| x == r).unwrap();
-            let wr: Vec<f32> = want_bi[i * 2560..(i + 1) * 2560].iter().map(|&u| bf(u)).collect();
+            let wr: Vec<f32> = want_bi[i * H..(i + 1) * H].iter().map(|&u| bf(u)).collect();
             let atol = 0.02 * rms(&wr);
-            for j in 0..2560 {
-                let (g, w) = (bf(got[r * 2560 + j]), wr[j]);
+            for j in 0..H {
+                let (g, w) = (bf(got[r * H + j]), wr[j]);
                 let tol = w.abs() / 64.0 + atol;
                 assert!((g - w).abs() <= tol, "{tag} M={m} row {r} col {j}: got {g}, want {w}, tol {tol}");
                 worst = worst.max((g - w).abs() / tol);
             }
             // pf_hc_up_q against its NumPy reference: 2^-6 |ref| + 0.03 x the row
             // RMS; an xn byte can flip by one FP8 step between GPU and NumPy.
-            let wq: Vec<f32> = want_q8[i * 2560..(i + 1) * 2560].iter().map(|&u| bf(u)).collect();
+            let wq: Vec<f32> = want_q8[i * H..(i + 1) * H].iter().map(|&u| bf(u)).collect();
             let atolq = 0.03 * rms(&wq);
-            for j in 0..2560 {
-                let (g, w) = (bf(gotq[r * 2560 + j]), wq[j]);
+            for j in 0..H {
+                let (g, w) = (bf(gotq[r * H + j]), wq[j]);
                 let e_ = (g - w).abs() / (w.abs() / 64.0 + atolq);
                 if e_ > 1.0 { qbad += 1; }
                 qworst = qworst.max(e_);
@@ -530,7 +533,7 @@ fn hc_case(tag: &str, prefix: &str, seed: u32, inject: bool) {
                     assert!((g - w).abs() <= w.abs() / 64.0 + 0.01 * rms(&wi), "{tag} inj M={m} row {r}: got {g}, want {w}");
                 }
             }
-            let row = got[r * 2560..(r + 1) * 2560].to_vec();
+            let row = got[r * H..(r + 1) * H].to_vec();
             if let Some(prev) = seen.get(&r) { assert_eq!(prev, &row, "{tag}: row {r} differs between M values"); } else { seen.insert(r, row); }
         }
         assert_eq!(qbad, 0, "{tag} M={m}: pf_hc_up_q outside tolerance (worst ratio {qworst:.2})");
@@ -546,11 +549,11 @@ fn hc_case(tag: &str, prefix: &str, seed: u32, inject: bool) {
         for c in chunks(&rows) {
             let xs: Vec<u16> = c.iter().flat_map(|&r| x[r * W..(r + 1) * W].iter().copied()).collect();
             let xsd = upload(&e.ctx, &xs);
-            let bid = zeros::<u16>(&e.ctx, c.len() * 2560);
+            let bid = zeros::<u16>(&e.ctx, c.len() * H);
             let injd = zeros::<u16>(&e.ctx, c.len() * 4);
             let (xp2, ldx2, mm2, np2, wd, sd, ds, wu, su, bp, ldb, ip, eps2, pp, rp2, ap, barp) =
                 (xsd.device_ptr(), W as i32, c.len() as i32, norm.device_ptr(), pd.w.device_ptr(), pd.s.device_ptr(), pd.strips as i32,
-                 pu.w.device_ptr(), pu.s.device_ptr(), bid.device_ptr(), 2560i32, injd.device_ptr(), 1e-6f32, pbuf.device_ptr(),
+                 pu.w.device_ptr(), pu.s.device_ptr(), bid.device_ptr(), H as i32, injd.device_ptr(), 1e-6f32, pbuf.device_ptr(),
                  rrd.device_ptr(), actd.device_ptr(), bar.device_ptr());
             let cfg = LaunchConfig { grid: (dense::GRID, 1, 1), block: (dense::HC_PRE_THREADS, 1, 1), shared_mem_bytes: dense::HC_PRE_SMEM_BYTES, pdl: false };
             unsafe {
@@ -561,8 +564,8 @@ fn hc_case(tag: &str, prefix: &str, seed: u32, inject: bool) {
             e.stream.synchronize().unwrap();
             let dec = bid.to_vec().unwrap();
             for (i, &r) in c.iter().enumerate() {
-                let a: Vec<f32> = got[r * 2560..(r + 1) * 2560].iter().map(|&u| bf(u)).collect();
-                let b: Vec<f32> = dec[i * 2560..(i + 1) * 2560].iter().map(|&u| bf(u)).collect();
+                let a: Vec<f32> = got[r * H..(r + 1) * H].iter().map(|&u| bf(u)).collect();
+                let b: Vec<f32> = dec[i * H..(i + 1) * H].iter().map(|&u| bf(u)).collect();
                 let (rel, cos) = row_err(&a, &b);
                 assert!(rel <= 0.10 && cos >= 0.997, "{tag} M={m} row {r}: vs decode rel {rel:.4} cos {cos:.6}");
                 max_rel = max_rel.max(rel);
@@ -604,49 +607,49 @@ fn pf_shared_expert_matches_reference() {
     let pd = pack(&e, &[&format!("{pre}down_proj.weight")]);
     let fsw = function(&e, names::PF_GEMM_SWIGLU);
     let fg = function(&e, names::PF_GEMM_BF16);
-    let gumap = unsafe { pf::weight_map(pgu.w.device_ptr(), pgu.strips, 2560, 16).unwrap() };
-    let dmap = unsafe { pf::weight_map(pd.w.device_ptr(), pd.strips, 640, 32).unwrap() };
+    let gumap = unsafe { pf::weight_map(pgu.w.device_ptr(), pgu.strips, H, 16).unwrap() };
+    let dmap = unsafe { pf::weight_map(pd.w.device_ptr(), pd.strips, I, 32).unwrap() };
     let mut seen: HashMap<usize, Vec<u16>> = HashMap::new();
     for m in ms() {
-        let x = gen_act(160, m, 2560, 1.0);
+        let x = gen_act(160, m, H, 1.0);
         let xd = upload(&e.ctx, &x);
-        let (q, sx) = quantise(&e, &xd, 2560, m, 2560);
-        let h = zeros::<u16>(&e.ctx, m * 640);
-        let y = zeros::<u16>(&e.ctx, m * 2560);
+        let (q, sx) = quantise(&e, &xd, H, m, H);
+        let h = zeros::<u16>(&e.ctx, m * I);
+        let y = zeros::<u16>(&e.ctx, m * H);
         unsafe {
-            let amap = pf::act_map(q.device_ptr(), m, 2560).unwrap();
-            let (sp, lds, mm, kk, wt, ldw, ss, hp, ldh, band) = (sx.device_ptr(), pf::ldsx(m) as i32, m as i32, 2560i32,
-                pgu.swt.device_ptr(), pf::ldsw(pgu.strips) as i32, pgu.strips as i32, h.device_ptr(), 640i32, pf::band_for(2560));
+            let amap = pf::act_map(q.device_ptr(), m, H).unwrap();
+            let (sp, lds, mm, kk, wt, ldw, ss, hp, ldh, band) = (sx.device_ptr(), pf::ldsx(m) as i32, m as i32, H as i32,
+                pgu.swt.device_ptr(), pf::ldsw(pgu.strips) as i32, pgu.strips as i32, h.device_ptr(), I as i32, pf::band_for(H));
             dgx_gpu::launch_plus!(e.stream, &fsw, &gemm_cfg(pf::swiglu_grid(m, pgu.strips)), dgx_shapes::IS_QWEN4, 0u64; amap, gumap, sp, lds, mm, kk, wt, ldw, ss, hp, ldh, band).unwrap();
         }
-        let (qh, sxh) = quantise(&e, &h, 640, m, 640);
+        let (qh, sxh) = quantise(&e, &h, I, m, I);
         unsafe {
-            let amap = pf::act_map(qh.device_ptr(), m, 640).unwrap();
-            let (sp, lds, mm, kk, wt, ldw, ss, yp, ldy, band) = (sxh.device_ptr(), pf::ldsx(m) as i32, m as i32, 640i32,
-                pd.swt.device_ptr(), pf::ldsw(pd.strips) as i32, pd.strips as i32, y.device_ptr(), 2560i32, pf::band_for(640));
+            let amap = pf::act_map(qh.device_ptr(), m, I).unwrap();
+            let (sp, lds, mm, kk, wt, ldw, ss, yp, ldy, band) = (sxh.device_ptr(), pf::ldsx(m) as i32, m as i32, I as i32,
+                pd.swt.device_ptr(), pf::ldsw(pd.strips) as i32, pd.strips as i32, y.device_ptr(), H as i32, pf::band_for(I));
             dgx_gpu::launch_plus!(e.stream, &fg, &gemm_cfg(pf::gemm_grid(m, pf::n_tiles(pd.strips))), dgx_shapes::IS_QWEN4, 0u64; amap, dmap, sp, lds, mm, kk, wt, ldw, ss, yp, ldy, band).unwrap();
         }
         e.stream.synchronize().unwrap();
         let (gh, gy) = (h.to_vec().unwrap(), y.to_vec().unwrap());
         let (mut wh, mut wy) = (0f32, 0f32);
         for (i, &r) in rows_all.iter().enumerate().filter(|&(_, &r)| r < m) {
-            let hr: Vec<f32> = want_h[i * 640..(i + 1) * 640].iter().map(|&u| bf(u)).collect();
+            let hr: Vec<f32> = want_h[i * I..(i + 1) * I].iter().map(|&u| bf(u)).collect();
             let ah = 1e-3 * rms(&hr);
-            for j in 0..640 {
-                let (g, w) = (bf(gh[r * 640 + j]), hr[j]);
+            for j in 0..I {
+                let (g, w) = (bf(gh[r * I + j]), hr[j]);
                 let t = w.abs() / 64.0 + ah;
                 assert!((g - w).abs() <= t, "shared h M={m} row {r} col {j}: got {g}, want {w}");
                 wh = wh.max((g - w).abs() / t);
             }
-            let yr = &want_y[i * 2560..(i + 1) * 2560];
+            let yr = &want_y[i * H..(i + 1) * H];
             let ay = 0.01 * rms(yr);
-            for j in 0..2560 {
-                let (g, w) = (bf(gy[r * 2560 + j]), yr[j]);
+            for j in 0..H {
+                let (g, w) = (bf(gy[r * H + j]), yr[j]);
                 let t = w.abs() / 64.0 + ay;
                 assert!((g - w).abs() <= t, "shared y M={m} row {r} col {j}: got {g}, want {w}");
                 wy = wy.max((g - w).abs() / t);
             }
-            let row = gy[r * 2560..(r + 1) * 2560].to_vec();
+            let row = gy[r * H..(r + 1) * H].to_vec();
             if let Some(prev) = seen.get(&r) { assert_eq!(prev, &row, "shared: row {r} differs between M values"); } else { seen.insert(r, row); }
         }
         println!("shared M={m}: h worst error / tolerance {wh:.3}, y {wy:.3}");
@@ -667,7 +670,7 @@ fn pf_hc_combine_matches_reference() {
     let rows: Vec<usize> = fx["rows"].u32s().iter().map(|&r| r as usize).collect();
     let want = fx["proj_out.Xout"].u16s();
     let y: Vec<u16> = fx["proj_out.y"].f32s().iter().map(|&v| bf16_bits(v)).collect();
-    const W: usize = 10240;
+    const W: usize = dgx_shapes::XW;
     let full = residual(113, 8192);
     let inj_full = gen_act(123, 8192, 4, 3.0);
     let n = rows.len();
@@ -681,7 +684,7 @@ fn pf_hc_combine_matches_reference() {
     let fnq = e.module.function(names::PF_HC_NORM_QUANT).unwrap();
     let cfg = LaunchConfig::linear(n as u32, pf::HC_NORM_THREADS);
     let (xp, ldx, mm, yp, ldy, ip, np, eps, lds) =
-        (xd.device_ptr(), W as i32, n as i32, yd.device_ptr(), 2560i32, id.device_ptr(), norm.device_ptr(), 1e-6f32, pf::ldsx(n) as i32);
+        (xd.device_ptr(), W as i32, n as i32, yd.device_ptr(), H as i32, id.device_ptr(), norm.device_ptr(), 1e-6f32, pf::ldsx(n) as i32);
     unsafe {
         let (qp, sp, rp) = (q1.device_ptr(), s1.device_ptr(), r1.device_ptr());
         e.stream.launch(&fc, &cfg, &mut args![xp, ldx, mm, yp, ldy, ip, np, eps, qp, sp, lds, rp]).unwrap();
@@ -694,7 +697,7 @@ fn pf_hc_combine_matches_reference() {
         let (g, w) = (bf(got[i]), bf(want[i]));
         let ulp = f32::from_bits(((w.abs().max(f32::MIN_POSITIVE).to_bits() >> 23) - 7) << 23);
         // One ulp, plus the gate's rounding (__expf) when X + y g cancels.
-        let tol = ulp + 4e-6 * bf(y[(i / W) * 2560 + (i % W) % 2560]).abs();
+        let tol = ulp + 4e-6 * bf(y[(i / W) * H + (i % W) % H]).abs();
         assert!((g - w).abs() <= tol, "combine row {} col {}: got {g}, want {w}", rows[i / W], i % W);
     }
     assert!(q1.to_vec().unwrap() == q2.to_vec().unwrap(), "combine: FP8 xn differs from norm_quant on the combined X");
@@ -711,16 +714,16 @@ fn pf_hc_combine_matches_reference() {
 #[ignore = "launches CUDA: run under the GPU lock"]
 fn pf_moe_finalize_hc_matches_unfused() {
     let e = env();
-    const W: usize = 10240;
-    const H: usize = 2560;
+    const W: usize = dgx_shapes::XW;
+    const K: usize = dgx_shapes::TOPK;
     let norm = upload(&e.ctx, &read_all(&e, &format!("{L}layers.0.attn_hyper_connection.hc_norm.weight")));
     let ffin = e.module.function(c"moe_pf_finalize").unwrap();
     let ffc = e.module.function(names::PF_HC_COMBINE_NORM_QUANT).unwrap();
     let ffused = e.module.function(names::PF_MOE_FINALIZE_HC).unwrap();
     for (n, shared) in [(1usize, true), (77, true), (300, false), (300, true), (8192, true)] {
         let tag = format!("{n} rows, shared {shared}");
-        // Expert outputs: 10 per row in a shuffled member order, as the plan places them.
-        let members = n * 10;
+        // Expert outputs: TOPK per row in a shuffled member order, as the plan places them.
+        let members = n * K;
         let y = gen_act(301, members, H, 2.0);
         let pos: Vec<i32> = (0..members).map(|i| ((i as u64 * 7919 + 13) % members as u64) as i32).collect();
         let w: Vec<f32> = (0..members).map(|i| 0.02 + (h32(i as u32 ^ 0x5bd1) >> 8) as f32 * (1.0 / 16777216.0) * 0.2).collect();
@@ -746,8 +749,8 @@ fn pf_moe_finalize_hc_matches_unfused() {
             // Fused, in pieces of 128 rows.
             for r0 in (0..n).step_by(128) {
                 let rows = 128.min(n - r0);
-                let po = pd.device_ptr() + (r0 * 10 * 4) as u64;
-                let wp = wd.device_ptr() + (r0 * 10 * 4) as u64;
+                let po = pd.device_ptr() + (r0 * K * 4) as u64;
+                let wp = wd.device_ptr() + (r0 * K * 4) as u64;
                 let swp = swd.device_ptr() + (r0 * 4) as u64;
                 let syo = if shared { syp + (r0 * H * 2) as u64 } else { 0 };
                 let xp = x2.device_ptr() + (r0 * W * 2) as u64;

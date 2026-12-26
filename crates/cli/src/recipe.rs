@@ -199,7 +199,10 @@ fn check_allowed(section: &str, key: &str, v: &Value, a: Allowed) -> Result<()> 
 /// A merged recipe: every table's keys with the origin of each value.
 #[derive(Debug, Clone)]
 pub struct Resolved {
+    /// The recipe's key: what the files that dgxer writes say.
     pub name: String,
+    /// The name that people see; another one than the key for a built-in recipe that was renamed ([`crate::store`]).
+    pub shown: String,
     /// The `extends` chain, root first, ending with this recipe.
     pub chain: Vec<String>,
     /// section -> key -> (value, origin), sorted by key.
@@ -216,7 +219,7 @@ impl Resolved {
     }
 
     pub fn family(&self) -> Result<&str> {
-        self.str("model", "family").ok_or_else(|| anyhow!("recipe {}: model.family is not set", self.name))
+        self.str("model", "family").ok_or_else(|| anyhow!("recipe {}: model.family is not set", self.shown))
     }
 
     /// The checkpoints whose prepared weights this recipe starts from, as (repository, revision): the recipe's own
@@ -276,7 +279,7 @@ impl Resolved {
 
     /// Checks between tables that need no serve binary.
     pub fn check_cross(&self) -> Result<()> {
-        let n = &self.name;
+        let n = &self.shown;
         for (s, k) in [("model", "family"), ("model", "repo"), ("model", "revision"), ("prepare", "checkpoint")] {
             if self.get(s, k).is_none() {
                 bail!("recipe {n}: {s}.{k} is not set");
@@ -334,7 +337,7 @@ pub fn merge(chain: &[&RecipeFile]) -> Result<Resolved> {
             }
         }
     }
-    Ok(Resolved { name: last.name.clone(), chain: chain.iter().map(|f| f.name.clone()).collect(), tables })
+    Ok(Resolved { name: last.name.clone(), shown: last.name.clone(), chain: chain.iter().map(|f| f.name.clone()).collect(), tables })
 }
 
 /// The stage each table belongs to, for `diff` and fingerprints.

@@ -253,6 +253,65 @@ pub fn w4a16_from(v: Option<&str>, default: bool) -> std::result::Result<(bool, 
     }
 }
 
+/// Bytes of the device buffers of [`Prefill::new`] for up to `max_rows` rows, for a check before there is a GPU
+/// context. `Prefill::alloc` does not call this; the test below fails when its allocations change.
+pub fn buffer_bytes(max_rows: usize) -> u64 {
+    let rows = max_rows as u64;
+    let members = rows * TOP_K as u64;
+    let (hidden, inter, nexp) = (HIDDEN as u64, INTER as u64, NEXP as u64);
+    let (xq_b, xs_b, hq_b, hs_b) = (hidden / 2, hidden / 16, inter / 2, inter / 16);
+    // Four bytes an element: block counts and bases, the plan, the member and top-k arrays, logits and per-row values.
+    let words = 2 * rows.div_ceil(ROWS_PER_BLOCK as u64) * nexp + PLAN_WORDS as u64 + members * 5 + rows * LOGIT_STRIDE as u64 + rows * 2;
+    // One byte an element: the quantised inputs (twice) and hidden rows with their scales.
+    let bytes = 2 * rows * (xq_b + xs_b) + members * (hq_b + hs_b);
+    // Two bytes an element: the outputs of the routed experts and the second copy of their hidden rows.
+    let halves = members * hidden + rows * hidden + members * inter;
+    4 * words + bytes + 2 * halves
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    /// The allocations of `Prefill::alloc`. A runtime comparison needs a GPU; this one reads the source.
+    const ALLOCATIONS: &[&str] = &[
+        "block_cnt: DeviceBuffer::alloc(ctx, nblk * NEXP)?,",
+        "block_base: DeviceBuffer::alloc(ctx, nblk * NEXP)?,",
+        "plan: DeviceBuffer::alloc(ctx, PLAN_WORDS)?,",
+        "member_row: DeviceBuffer::alloc(ctx, members)?,",
+        "member_rank: DeviceBuffer::alloc(ctx, members)?,",
+        "pos_of: DeviceBuffer::alloc(ctx, members)?,",
+        "xq: DeviceBuffer::alloc(ctx, max_rows * xq_b)?,",
+        "xs: DeviceBuffer::alloc(ctx, max_rows * xs_b)?,",
+        "hq: DeviceBuffer::alloc(ctx, members * hq_b)?,",
+        "hs: DeviceBuffer::alloc(ctx, members * hs_b)?,",
+        "y: DeviceBuffer::alloc(ctx, members * HIDDEN)?,",
+        "out: DeviceBuffer::alloc(ctx, max_rows * HIDDEN)?,",
+        "logits: DeviceBuffer::alloc(ctx, max_rows * LOGIT_STRIDE)?,",
+        "topk_id: DeviceBuffer::alloc(ctx, members)?,",
+        "topk_w: DeviceBuffer::alloc(ctx, members)?,",
+        "shared_w: DeviceBuffer::alloc(ctx, max_rows)?,",
+        "row_in: DeviceBuffer::alloc(ctx, max_rows)?,",
+        "xq2: DeviceBuffer::alloc(ctx, if fp8 { 1 } else { max_rows * xq_b })?,",
+        "xs2: DeviceBuffer::alloc(ctx, if fp8 { 1 } else { max_rows * xs_b })?,",
+        "h16: DeviceBuffer::alloc(ctx, if fp8 { 1 } else { members * INTER })?,",
+    ];
+
+    #[test]
+    fn buffer_bytes_counts_the_allocations() {
+        let source = include_str!("prefill.rs");
+        // The last occurrence: this test's own line, above the function, has the same words.
+        let body = source.rsplit("fn alloc(ctx: &Arc<Context>, max_rows: usize, fp8: bool)").next().unwrap();
+        let body = body.split("\n    }\n").next().unwrap();
+        let found: Vec<&str> = body.lines().map(str::trim).filter(|l| l.contains("DeviceBuffer::alloc")).collect();
+        assert_eq!(found, ALLOCATIONS, "see buffer_bytes");
+        // Every element type the sizes are written for.
+        for field in ["block_cnt: DeviceBuffer<i32>,", "xq: DeviceBuffer<u8>,", "y: DeviceBuffer<u16>,", "out: DeviceBuffer<u16>,", "logits: DeviceBuffer<f32>,", "h16: DeviceBuffer<u16>,"] {
+            assert!(source.lines().any(|l| l.trim().trim_start_matches("pub ") == field), "prefill.rs no longer has `{field}`: see buffer_bytes");
+        }
+        // Linear in the rows, apart from the block counts.
+        assert!(super::buffer_bytes(16_384) > 16 * super::buffer_bytes(1024) - (1 << 20));
+    }
+}
+
 #[cfg(test)]
 mod w4a16_tests {
     use super::w4a16_from;

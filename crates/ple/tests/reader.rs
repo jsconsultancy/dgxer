@@ -9,9 +9,10 @@ use dgx_gpu::{Context, DeviceBuffer, Function, LaunchConfig, Module, Stream, Wai
 use dgx_kernels::{FATBIN, names};
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 use dgx_ple::table::DirectBuf;
-use dgx_ple::{CONTEXT_LEN, NUM_HEADS, NgramHasher, PleReader, PleTable, ROW_BYTES, ReaderConfig};
+use dgx_ple::{CONTEXT_LEN, NUM_HEADS, NgramHasher, PleReader, PleTable, ROW_BYTES, ReaderConfig, RowFormat};
 
-const TOKEN_BYTES: usize = NUM_HEADS * ROW_BYTES; // 2560
+/// The largest token of a build. A table's own token is NUM_HEADS times the format's `slot_bytes`.
+const TOKEN_BYTES: usize = NUM_HEADS * ROW_BYTES;
 
 struct Env {
     ctx: Arc<Context>,
@@ -27,18 +28,35 @@ fn env() -> Env {
     let module = Module::load(&ctx, FATBIN).unwrap();
     let dir = default_checkpoint_dir().expect("checkpoint");
     let idx = CheckpointIndex::open(&dir).unwrap();
+    let table = Arc::new(PleTable::open(&idx).unwrap());
+    // The engine's choice: the Qwen4 build has a gather of its own for FP8 rows.
+    let gather = match table.format {
+        RowFormat::Fp8 { .. } if dgx_shapes::IS_QWEN4 => names::PLE_GATHER_F8,
+        RowFormat::Nvfp4 { .. } => panic!("this test gathers FP8 and BF16 rows only"),
+        _ => names::PLE_GATHER,
+    };
     let eos = ModelConfig::from_file(&dir.join("config.json")).unwrap().text_config.eos_token_id;
     Env {
-        gather: module.function(names::PLE_GATHER).unwrap(),
+        gather: module.function(gather).unwrap(),
         done: module.function(names::PLE_ROUND_DONE).unwrap(),
         stream_read: module.function(names::STREAM_READ).unwrap(),
-        table: Arc::new(PleTable::open(&idx).unwrap()),
+        table,
         hasher: NgramHasher::from_checkpoint(&idx, eos).unwrap(),
         ctx,
     }
 }
 
 impl Env {
+    /// Bytes of one gathered row.
+    fn slot(&self) -> usize {
+        self.table.format.slot_bytes()
+    }
+
+    /// The gather copies 16 bytes a thread.
+    fn gather_cfg(&self, tokens: u32) -> LaunchConfig {
+        LaunchConfig::linear(tokens, (NUM_HEADS * self.slot() / 16) as u32)
+    }
+
     /// The graph side of one round of `tokens` tokens: wait for every row,
     /// gather into `e8`, release the round.
     fn enqueue_round(&self, s: &Stream, r: &PleReader, tokens: u32, e8: u64) {
@@ -47,7 +65,7 @@ impl Env {
         s.wait_value32(t.ready_device_ptr(), n, WaitCond::Geq).unwrap();
         let (cache, slots, tab) = (r.cache_device_ptr(), t.slots_device_ptr(), t.device_ptr());
         unsafe {
-            s.launch(&self.gather, &LaunchConfig::linear(tokens, 160), &mut args![cache, slots, e8]).unwrap();
+            s.launch(&self.gather, &self.gather_cfg(tokens), &mut args![cache, slots, e8]).unwrap();
             s.launch(&self.done, &LaunchConfig::linear(1, 32), &mut args![tab, n]).unwrap();
         }
     }
@@ -57,22 +75,25 @@ impl Env {
         let mut buf = DirectBuf::new();
         for (i, &row) in rows.iter().enumerate() {
             let want = self.table.read_row_direct(row as u64, &mut buf).unwrap();
-            assert_eq!(&got[i * ROW_BYTES..][..ROW_BYTES], &want[..], "{what}: entry {i}, row {row}");
+            let n = self.slot();
+            assert_eq!(&got[i * n..][..n], &want[..n], "{what}: entry {i}, row {row}");
         }
     }
 }
 
-/// Requests of a recorded serving token stream: prompt then completion.
-fn recorded_requests(n: usize) -> Vec<Vec<i64>> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../results/raw/ple/pv1-tokens.jsonl");
-    std::fs::read_to_string(path)
-        .unwrap()
+/// Requests of a recorded serving token stream: prompt then completion, and the prompt's length.
+fn recorded_requests(n: usize) -> Vec<(Vec<i64>, usize)> {
+    let path = std::env::var("DGX_PLE_TOKENS").expect("set DGX_PLE_TOKENS to a JSONL file with prompt_token_ids and token_ids");
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
         .lines()
         .take(n)
         .map(|l| {
             let v: serde_json::Value = serde_json::from_str(l).unwrap();
             let ids = |k: &str| v[k].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect::<Vec<_>>();
-            [ids("prompt_token_ids"), ids("token_ids")].concat()
+            let prompt = ids("prompt_token_ids");
+            let n = prompt.len();
+            ([prompt, ids("token_ids")].concat(), n)
         })
         .collect()
 }
@@ -108,17 +129,7 @@ fn recorded_stream_gathers_the_rows_direct_reads_return() {
     let cfg = ReaderConfig { cache_bytes: 2 << 20, reader_cpu: None, poison: Some(0xEE), ..Default::default() };
     let mut r = PleReader::start(&e.ctx, e.table.clone(), cfg).unwrap();
     let reqs = recorded_requests(3);
-    let prompt_lens = {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../results/raw/ple/pv1-tokens.jsonl");
-        std::fs::read_to_string(path)
-            .unwrap()
-            .lines()
-            .take(3)
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["prompt_token_ids"].as_array().unwrap().len())
-            .collect::<Vec<_>>()
-    };
-    let rounds: Vec<Vec<i64>> =
-        reqs.iter().zip(&prompt_lens).flat_map(|(t, &p)| rounds_of(&e.hasher, t, p)).collect();
+    let rounds: Vec<Vec<i64>> = reqs.iter().flat_map(|(t, p)| rounds_of(&e.hasher, t, *p)).collect();
     let total_rows: usize = rounds.iter().map(|x| x.len()).sum();
     let e8 = DeviceBuffer::<u8>::alloc(&e.ctx, total_rows * ROW_BYTES).unwrap();
     let s = Stream::new(&e.ctx).unwrap();
@@ -131,7 +142,7 @@ fn recorded_stream_gathers_the_rows_direct_reads_return() {
     for rows in &rounds {
         last = r.submit_round(rows.clone()).unwrap();
         e.enqueue_round(&s, &r, (rows.len() / NUM_HEADS) as u32, e8.device_ptr() + off as u64);
-        off += rows.len() * ROW_BYTES;
+        off += rows.len() * e.slot();
     }
     s.synchronize().unwrap();
     let secs = t0.elapsed().as_secs_f64();
@@ -229,14 +240,14 @@ fn graph_replay_waits_for_delayed_reads() {
     let rows = ids.concat();
     r.submit_round(rows.clone()).unwrap();
     let (cache, slots, out) = (r.cache_device_ptr(), r.table().slots_device_ptr(), e8.device_ptr());
-    unsafe { s.launch(&e.gather, &LaunchConfig::linear(TOKENS, 160), &mut args![cache, slots, out]).unwrap() };
+    unsafe { s.launch(&e.gather, &e.gather_cfg(TOKENS), &mut args![cache, slots, out]).unwrap() };
     s.synchronize().unwrap();
     let early = e8.to_vec().unwrap();
     let wrong = (0..rows.len())
         .filter(|&i| {
             let mut buf = DirectBuf::new();
             let want = e.table.read_row_direct(rows[i] as u64, &mut buf).unwrap();
-            early[i * ROW_BYTES..][..ROW_BYTES] != want[..]
+            early[i * e.slot()..][..e.slot()] != want[..e.slot()]
         })
         .count();
     eprintln!("control without the wait: {wrong} of {} rows wrong", rows.len());

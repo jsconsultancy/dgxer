@@ -21,6 +21,11 @@ toktrie = "=1.9.1"
 regex = "1"
 # Image data: URIs (vision input); the version already in Cargo.lock.
 base64 = "=0.13.1"
+# Pixel decoding (pixels.rs): pure Rust decoders, one per accepted format.
+png = "=0.18.1"
+zune-jpeg = "=0.5.19"
+image-webp = "=0.2.5"
+gif = { version = "=0.14.2", default-features = false, features = ["std"] }
 dgx-model.workspace = true
 
 [dev-dependencies]

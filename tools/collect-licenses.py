@@ -52,7 +52,7 @@ EXCLUDED = {
 # Lock-closure crates for other targets, left out by name.
 TARGET_ONLY = re.compile(r"^(windows|winapi|wasi|wasm|js-sys|web-sys|hermit|redox|r-efi)")
 KNOWN = {"MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib",
-         "Unlicense", "BSL-1.0", "Unicode-3.0", "Unicode-DFS-2016"}
+         "Unlicense", "0BSD", "BSL-1.0", "Unicode-3.0", "Unicode-DFS-2016"}
 # File-name patterns that hold an identifier's text in a crate's own files.
 TEXT_FILE = {"MIT": r"mit", "Apache-2.0": r"apache", "BSD-2-Clause": r"bsd|httprouter", "BSD-3-Clause": r"bsd|httprouter",
              "ISC": r"isc", "Zlib": r"zlib", "Unicode-3.0": r"unicode", "Unicode-DFS-2016": r"unicode"}

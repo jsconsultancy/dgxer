@@ -43,7 +43,7 @@ impl Fixture {
     /// Submits a request that generates until dropped and waits until it holds the lane.
     async fn occupy_lane(&self) -> RequestHandle {
         let params = SamplingParams { max_tokens: 1_000_000, ignore_eos: true, ..SamplingParams::default() };
-        let h = self.engine.clone().submit(GenerateRequest { prompt: vec![1, 2, 3], params, grammar: None }).unwrap();
+        let h = self.engine.clone().submit(GenerateRequest { prompt: vec![1, 2, 3], params, grammar: None, pictures: Vec::new() }).unwrap();
         self.until(|e| e.running() == 1 && e.waiting() == 0).await;
         h
     }
@@ -52,7 +52,7 @@ impl Fixture {
     async fn wait_in_queue(&self) -> RequestHandle {
         let n = self.engine.waiting();
         let params = SamplingParams { max_tokens: 4, ..SamplingParams::default() };
-        let h = self.engine.clone().submit(GenerateRequest { prompt: vec![1, 2, 3], params, grammar: None }).unwrap();
+        let h = self.engine.clone().submit(GenerateRequest { prompt: vec![1, 2, 3], params, grammar: None, pictures: Vec::new() }).unwrap();
         assert_eq!(self.engine.waiting(), n + 1);
         h
     }

@@ -7,10 +7,15 @@ pub mod anthropic;
 pub mod api;
 pub mod auth;
 pub mod encoder_qwen4;
+#[cfg(test)]
+mod media_order_tests;
 pub mod engine;
 pub mod grammar;
+mod intake;
 pub mod mock;
 pub mod parser;
+pub mod pictures;
+pub mod pixels;
 pub mod pyjson;
 pub mod responses;
 pub mod segment;
@@ -139,6 +144,7 @@ pub fn app_state_with_files(
     };
     let mut defaults = Map::new();
     defaults.insert("enable_thinking".into(), json!(false));
+    let decode_pool = pixels::DecodePool::default().for_output_limit(vision.max_image_pixels);
     let cfg = api::ServerConfig {
         model_name: model_name.to_string(),
         max_model_len,
@@ -165,6 +171,11 @@ pub fn app_state_with_files(
         requests_total: AtomicU64::new(0),
         real_vocab: rv,
         prep_delay_ms: AtomicU64::new(0),
+        large_prep: Arc::new(tokio::sync::Semaphore::new(1)),
+        large_places: Arc::new(tokio::sync::Semaphore::new(api::LARGE_PLACES)),
+        decode_pool,
+        picture_memory: pictures::HostBudget::new(intake::PICTURE_MEMORY_BYTES),
+        picture_wait: intake::PICTURE_WAIT,
     }))
 }
 

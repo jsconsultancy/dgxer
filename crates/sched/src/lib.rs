@@ -3,6 +3,7 @@
 //! scheduling layer).
 
 pub mod lane;
+pub mod media_key;
 pub mod pool;
 pub mod prefix;
 pub mod quantum;

@@ -3,12 +3,14 @@
 //!
 //! With vision off every image-bearing request must render exactly as before
 //! (the omitted note). With vision on, `data:` URI images are decoded,
-//! checked against the per-image and per-request caps, counted as
+//! resized to the per-image limit, checked against the request's limit on pixels, counted as
 //! `<|vision_start|>`, N `<|image_pad|>`, `<|vision_end|>`, and a generation
 //! request with one is answered 501 without reaching the engine. Like
 //! tests/media.rs they need the checkpoint's tokenizer.json,
 //! chat_template.jinja and generation_config.json; without them each test
 //! returns early.
+
+mod common;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,9 +19,9 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use dgx_server::mock::MockMode;
-use dgx_server::tokenizer::Tokenizer;
+use dgx_server::tokenizer::{MEDIA_TOKENS, Tokenizer};
 use dgx_server::vision::testing::{data_uri, gif, jpeg, png, webp_vp8};
-use dgx_server::vision::{NOT_BUILT, REMOTE_DISABLED, VisionConfig};
+use dgx_server::vision::{MAX_SOURCE_PIXELS, NO_TOWER, REMOTE_DISABLED, VisionConfig, parse_image};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -71,6 +73,11 @@ fn fixture(vision: VisionConfig) -> Option<Fixture> {
     let engine = dgx_server::mock_engine(&tok, mode, Duration::ZERO).unwrap();
     let state = dgx_server::app_state_with_vision(&d, engine, "qwen3.8-flash-next", 262_144, vision).unwrap();
     Some(Fixture { app: dgx_server::api::router(state), tok, prompt })
+}
+
+/// The checkpoint is Qwen4's ([`common::qwen4`]).
+fn qwen4() -> bool {
+    common::qwen4(&ckpt().expect("a fixture was made"))
 }
 
 fn off() -> Option<Fixture> {
@@ -177,14 +184,6 @@ async fn requests_without_images_render_the_same_with_vision_on() {
     let bodies = [
         chat_body(json!("Hello <|vision_start|><|image_pad|><|vision_end|> there")),
         chat_body(json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])),
-        chat_body(json!([{"type": "text", "text": "Watch:"}, {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}},
-                         {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}])),
-        // Images outside user and tool messages keep the note with vision on.
-        json!({"model": "m", "max_tokens": 5, "tools": tools, "messages": [
-            {"role": "system", "content": [{"type": "text", "text": "Be terse."}, chat_image(&png_uri(64, 64))]},
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": [{"type": "text", "text": "seen"}, chat_image(&png_uri(64, 64))]},
-            {"role": "user", "content": "again"}]}),
     ];
     for body in bodies {
         let (s1, r1) = post(&a.app, "/v1/chat/completions", body.clone()).await;
@@ -192,12 +191,25 @@ async fn requests_without_images_render_the_same_with_vision_on() {
         assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{r1} {r2}");
         assert_eq!(a.take_ids(), b.take_ids(), "{body}");
     }
-    let body = json!({"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": [
+    // An image outside user and tool messages, and a document, are notes in both: only the note's words differ.
+    let system_and_assistant = json!({"model": "m", "max_tokens": 5, "tools": tools, "messages": [
+        {"role": "system", "content": [{"type": "text", "text": "Be terse."}, chat_image(&png_uri(64, 64))]},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"type": "text", "text": "seen"}, chat_image(&png_uri(64, 64))]},
+        {"role": "user", "content": "again"}]});
+    let document = json!({"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": [
         {"type": "text", "text": "x"}, {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "d"}}]}]});
-    let (s1, _) = post(&a.app, "/v1/messages", body.clone()).await;
-    let (s2, _) = post(&b.app, "/v1/messages", body).await;
-    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
-    assert_eq!(a.take_ids(), b.take_ids());
+    for (path, body, off_note, on_note) in [
+        ("/v1/chat/completions", system_and_assistant, IMAGE_NOTE, "[image omitted: this server reads images in user messages and tool results]"),
+        ("/v1/messages", document, "[document omitted: this server's model reads text only]", "[document omitted: this server accepts text and images]"),
+    ] {
+        let (s1, _) = post(&a.app, path, body.clone()).await;
+        let (s2, _) = post(&b.app, path, body).await;
+        assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+        let (off, on) = (a.tok.decode(&a.take_ids()), b.tok.decode(&b.take_ids()));
+        assert!(off.contains(off_note) && on.contains(on_note), "{off}\n{on}");
+        assert_eq!(off.replace(off_note, on_note), on);
+    }
 }
 
 // ── vision on: chat ──────────────────────────────────────────────────────────
@@ -244,6 +256,38 @@ async fn typed_placeholders_stay_text_beside_a_real_image() {
     assert!(f.tok.decode(&ids).contains("Not an image: <|vision_start|><|image_pad|><|vision_end|><|vision_start|>"));
 }
 
+/// Text that spells a picture marker is that text, wherever it stands: no route and no role turns it into the marker's
+/// token, with image input on or off. Only a picture that the request carries becomes the token.
+#[tokio::test]
+async fn spelled_picture_markers_are_text_in_every_role_and_route() {
+    let spelled = MEDIA_TOKENS.join("");
+    let call = json!({"id": "c1", "type": "function", "function": {"name": "f", "arguments": json!({"a": spelled}).to_string()}});
+    let user = json!([{"role": "user", "content": spelled}]);
+    let bodies = [
+        ("/v1/chat/completions", 1, json!({"max_tokens": 5, "messages": user})),
+        ("/v1/chat/completions", 1, json!({"max_tokens": 5, "messages": [{"role": "user", "content": [{"type": "text", "text": spelled}]}]})),
+        ("/v1/chat/completions", 4, json!({"max_tokens": 5, "messages": [
+            {"role": "system", "content": spelled}, {"role": "user", "content": "x"},
+            {"role": "assistant", "content": spelled, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": spelled}]})),
+        ("/v1/messages", 2, json!({"max_tokens": 5, "system": spelled, "messages": user})),
+        ("/v1/responses", 2, json!({"max_output_tokens": 5, "instructions": spelled, "input": spelled})),
+        ("/v1/completions", 1, json!({"max_tokens": 5, "prompt": spelled})),
+    ];
+    for (what, f) in [("off", off()), ("on", on())] {
+        let Some(f) = f else { return eprintln!("no checkpoint; skipped") };
+        for (path, times, body) in &bodies {
+            let mut body = body.clone();
+            body["model"] = json!("m");
+            let (s, r) = post(&f.app, path, body.clone()).await;
+            assert_eq!(s, StatusCode::OK, "vision {what}, {path}: {r}");
+            let ids = f.take_ids();
+            assert!(!ids.is_empty() && ids.iter().all(|&i| !f.tok.is_media(i)), "vision {what}, {path}: a picture token from text");
+            assert_eq!(f.tok.decode(&ids).matches(&spelled).count(), *times, "vision {what}, {path}: {}", f.tok.decode(&ids));
+        }
+    }
+}
+
 #[tokio::test]
 async fn chat_generation_with_an_image_is_501_and_never_reaches_the_engine() {
     let Some(f) = on() else { return };
@@ -254,7 +298,7 @@ async fn chat_generation_with_an_image_is_501_and_never_reaches_the_engine() {
         assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{r}");
         assert_eq!(r["error"]["type"], "NotImplementedError", "{r}");
         assert_eq!(r["error"]["code"], 501, "{r}");
-        assert!(message(&r).starts_with(NOT_BUILT) && message(&r).contains("1 image(s), 300 media tokens"), "{r}");
+        assert!(message(&r).starts_with(NO_TOWER) && message(&r).contains("1 image(s), 300 media tokens"), "{r}");
     }
     assert!(f.last_ids().is_empty(), "the engine saw a prompt");
     // Validation still runs first: a bad sampling parameter is a 400.
@@ -268,15 +312,21 @@ async fn chat_generation_with_an_image_is_501_and_never_reaches_the_engine() {
 }
 
 #[tokio::test]
-async fn video_parts_keep_the_note_with_vision_on() {
+async fn video_in_a_tool_result_keeps_a_note_with_vision_on() {
     let Some(f) = on() else { return };
-    let (s, r) = post(&f.app, "/v1/chat/completions", chat_body(json!([{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]))).await;
+    let note = "[video omitted: this server accepts text and images]";
+    let video = json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}});
+    let messages = |content: Value| json!([
+        {"role": "user", "content": "Record."},
+        {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "record", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": content}]);
+    let (s, r) = post(&f.app, "/v1/chat/completions", json!({"model": "m", "max_tokens": 5, "messages": messages(json!([video]))})).await;
     assert_eq!(s, StatusCode::OK, "{r}");
-    assert!(f.last_prompt().contains("[video omitted: this server's model reads text only]"), "{}", f.last_prompt());
+    assert!(f.last_prompt().contains(note), "{}", f.last_prompt());
     // Beside an image the note stays a text part.
-    let (s, r) = tokenize(&f, json!([{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}, chat_image(&png_uri(256, 256))])).await;
+    let (s, r) = post(&f.app, "/tokenize", json!({"model": "m", "messages": messages(json!([video, chat_image(&png_uri(256, 256))]))})).await;
     assert_eq!(s, StatusCode::OK, "{r}");
-    assert!(f.tok.decode(&ids_of(&r)).contains("[video omitted: this server's model reads text only]<|vision_start|>"));
+    assert!(f.tok.decode(&ids_of(&r)).contains(&format!("{note}<|vision_start|>")));
 }
 
 #[tokio::test]
@@ -307,47 +357,106 @@ async fn remote_and_bad_images_are_400s() {
 // ── caps ─────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn the_per_image_cap_passes_at_the_cap_and_rejects_one_over() {
+async fn an_image_over_the_limit_is_made_smaller_and_a_huge_one_is_rejected() {
     let Some(f) = on() else { return };
     let (s, r) = post(&f.app, "/v1/chat/completions", chat_body(json!([chat_image(&png_uri(2048, 2048))]))).await;
     assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{r}");
     assert!(message(&r).contains("4096 media tokens"), "{r}");
-    for (w, h) in [(2049, 2048), (4_194_305, 1), (4000, 3000)] {
-        let (s, r) = post(&f.app, "/v1/chat/completions", chat_body(json!([chat_image(&png_uri(w, h))]))).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{w}x{h}: {r}");
-        assert!(message(&r).contains("per-image cap of 4194304 pixels (max_image_pixels, 4096 image tokens)"), "{r}");
-    }
+    let (s, r) = post(&f.app, "/v1/chat/completions", chat_body(json!([chat_image(&png_uri(8000, 6000))]))).await;
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{r}");
+    assert!(message(&r).contains("16170 media tokens"), "{r}");
+    let (s, r) = post(&f.app, "/v1/chat/completions", chat_body(json!([chat_image(&png_uri(20_000, 20_000))]))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+    assert!(message(&r).contains("20000x20000 (400000000 pixels)"), "{r}");
 }
 
 #[tokio::test]
-async fn the_per_request_cap_passes_at_the_cap_and_rejects_one_over() {
+async fn image_tokens_have_no_limit_of_their_own() {
     let Some(f) = on() else { return };
     let big = || chat_image(&png_uri(2048, 2048));
-    // Four 4,096-token images are exactly 16,384 media tokens.
     let (s, r) = post(&f.app, "/v1/chat/completions", chat_body(json!([big(), big(), big(), big()]))).await;
     assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{r}");
     assert!(message(&r).contains("4 image(s), 16384 media tokens"), "{r}");
-    // One more 64-token image is over; across messages too.
+    // More than one image's most tokens, across messages.
     let body = json!({"model": "m", "max_tokens": 5, "messages": [
         {"role": "user", "content": [big(), big()]}, {"role": "assistant", "content": "ok"},
         {"role": "user", "content": [big(), big(), chat_image(&png_uri(16, 16))]}]});
     let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-    assert!(message(&r).contains("16448 media tokens, above this server's per-request cap of 16384 media tokens (max_media_tokens)"), "{r}");
+    assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{r}");
+    assert!(message(&r).contains("5 image(s), 16448 media tokens"), "{r}");
+}
+
+/// The grid of a picture of `w` x `h` pixels as a request with it gets it, or the message of its 400.
+fn grid_of(cfg: &VisionConfig, w: u32, h: u32) -> Result<[u32; 3], String> {
+    parse_image(&png_uri(w, h), cfg).map(|s| s.grid_thw)
+}
+
+/// The tower takes 8192 patches on a side. Only an output limit far above the default reaches that.
+#[test]
+fn a_side_longer_than_the_tower_takes_is_refused_when_the_request_arrives() {
+    let cfg = VisionConfig { enabled: true, max_image_pixels: MAX_SOURCE_PIXELS, ..VisionConfig::default() };
+    let long = 8192 * 16;
+    for (w, h, grid) in [(long, 672, [1, 42, 8192]), (672, long, [1, 8192, 42])] {
+        assert_eq!(grid_of(&cfg, w, h), Ok(grid), "{w}x{h}");
+    }
+    // One block of 32 pixels more.
+    for (w, h) in [(long + 32, 672), (672, long + 32)] {
+        let e = grid_of(&cfg, w, h).expect_err("accepted");
+        assert!(e.contains("8194 patches") && e.contains("at most 8192") && e.contains("vision_max_image_pixels"), "{e}");
+    }
+}
+
+/// With a small output limit, a side of one block at the least makes a narrow picture larger than the limit.
+#[test]
+fn more_patches_than_the_tower_takes_are_refused_when_the_request_arrives() {
+    let cfg = VisionConfig { enabled: true, max_image_pixels: 65_536, ..VisionConfig::default() };
+    assert_eq!(grid_of(&cfg, 256, 256), Ok([1, 16, 16]));
+    let e = grid_of(&cfg, 7200, 36).expect_err("accepted");
+    assert!(e.contains("452 patches") && e.contains("at most 256") && e.contains("vision_max_image_pixels"), "{e}");
+}
+
+/// At the default limit the tower takes every picture the other limits accept: the shorter sides one by one, with the
+/// longest other sides, both ways round.
+#[test]
+fn at_the_default_limit_no_accepted_picture_is_too_large_for_the_tower() {
+    let cfg = VisionConfig { enabled: true, ..VisionConfig::default() };
+    let area = MAX_SOURCE_PIXELS;
+    for short in 1..=area.isqrt() {
+        let long = (area / short).min(short * 200);
+        for long in [long, long.saturating_sub(15).max(short), long.saturating_sub(31).max(short), short] {
+            for (w, h) in [(long, short), (short, long)] {
+                let grid = grid_of(&cfg, w as u32, h as u32);
+                assert!(grid.is_ok(), "{w}x{h}: {grid:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_picture_too_large_for_the_tower_is_a_400_on_the_chat_route() {
+    let Some(f) = fixture(VisionConfig { enabled: true, max_image_pixels: MAX_SOURCE_PIXELS, ..VisionConfig::default() }) else { return };
+    // Too wide, and too tall.
+    let long = 8192 * 16 + 32;
+    for (w, h) in [(long, 672), (672, long)] {
+        let body = chat_body(json!([chat_image(&png_uri(w, h))]));
+        let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{w}x{h}: {r}");
+        assert!(message(&r).contains("at most 8192") && message(&r).contains("vision_max_image_pixels"), "{w}x{h}: {r}");
+        assert!(f.last_ids().is_empty(), "the engine saw a prompt");
+    }
 }
 
 #[tokio::test]
 async fn configured_caps_are_applied_and_named() {
-    let Some(f) = fixture(VisionConfig { enabled: true, max_image_pixels: 1_000_000, max_media_tokens: 1000 }) else { return };
+    let Some(f) = fixture(VisionConfig { enabled: true, max_image_pixels: 1_000_000, max_decoded_bytes: 5_000_000 }) else { return };
     // 1000x1000 -> 992x992, 961 tokens.
     let (s, r) = tokenize(&f, json!([chat_image(&png_uri(1000, 1000))])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let (s, r) = tokenize(&f, json!([chat_image(&png_uri(1001, 1000))])).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-    assert!(message(&r).contains("per-image cap of 1000000 pixels"), "{r}");
+    assert_eq!(s, StatusCode::OK, "made smaller, 961 tokens: {r}");
     let (s, r) = tokenize(&f, json!([chat_image(&png_uri(1000, 1000)), chat_image(&png_uri(1000, 1000))])).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-    assert!(message(&r).contains("per-request cap of 1000 media tokens"), "{r}");
+    assert!(message(&r).contains("more than 5000000 bytes as pixels"), "{r}");
 }
 
 // ── vision on: Anthropic ─────────────────────────────────────────────────────
@@ -398,7 +507,9 @@ async fn tool_message_images_are_placed_inside_the_tool_response() {
     assert_eq!(s, StatusCode::OK, "{r}");
     let text = f.tok.decode(&ids_of(&r));
     let pads = "<|image_pad|>".repeat(64);
-    assert!(text.contains(&format!("<tool_response>\nsaved<|vision_start|>{pads}<|vision_end|>\n</tool_response>")), "{text}");
+    let result = format!("saved<|vision_start|>{pads}<|vision_end|>");
+    let result = if qwen4() { format!("<|im_start|>tool\n{result}\n<|im_end|>") } else { format!("<tool_response>\n{result}\n</tool_response>") };
+    assert!(text.contains(&result), "{text}");
 }
 
 #[tokio::test]
@@ -409,7 +520,7 @@ async fn anthropic_images_are_501_and_remote_urls_400() {
     assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{r}");
     assert_eq!(r["type"], "error", "{r}");
     assert_eq!(r["error"]["type"], "api_error", "{r}");
-    assert!(r["error"]["message"].as_str().unwrap().starts_with(NOT_BUILT), "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().starts_with(NO_TOWER), "{r}");
 
     let url = json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}});
     for path in ["/v1/messages", "/v1/messages/count_tokens"] {
@@ -423,10 +534,10 @@ async fn anthropic_images_are_501_and_remote_urls_400() {
     let (s, r) = post(&f.app, "/v1/messages", messages(json!([file]))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
     assert!(r["error"]["message"].as_str().unwrap().contains("file sources are not supported"), "{r}");
-    let big = anthropic_image("image/png", &png(2049, 2048));
+    let big = anthropic_image("image/png", &png(20_000, 20_000));
     let (s, r) = post(&f.app, "/v1/messages/count_tokens", messages(json!([big]))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-    assert!(r["error"]["message"].as_str().unwrap().contains("per-image cap of 4194304 pixels"), "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("this server reads images of up to 178956970 pixels"), "{r}");
     assert!(f.last_ids().is_empty());
 }
 
@@ -439,7 +550,7 @@ async fn responses_images_are_501_and_file_ids_and_remote_urls_400() {
     let (s, r) = post(&f.app, "/v1/responses", input(json!([{"type": "input_text", "text": "Look:"}, {"type": "input_image", "image_url": png_uri(640, 480), "detail": "auto"}]))).await;
     assert_eq!(s, StatusCode::NOT_IMPLEMENTED, "{r}");
     assert_eq!(r["error"]["type"], "NotImplementedError", "{r}");
-    assert!(message(&r).starts_with(NOT_BUILT) && message(&r).contains("300 media tokens"), "{r}");
+    assert!(message(&r).starts_with(NO_TOWER) && message(&r).contains("300 media tokens"), "{r}");
 
     let (s, r) = post(&f.app, "/v1/responses", input(json!([{"type": "input_image", "file_id": "file_1"}]))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");

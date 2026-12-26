@@ -36,9 +36,9 @@ fn readme_release(text: &str) -> String {
 
 /// Recipe name, then the README quickstart's checkpoint repository.
 const CASES: &[(&str, &str)] = &[
-    ("qwen38", "nvidia/Qwen3.8-Flash-Next-FP4-Local"),
+    ("qwen38-fp4local", "nvidia/Qwen3.8-Flash-Next-FP4-Local"),
     ("qwen38-nvfp4", "nvidia/Qwen3.8-Flash-Next-NVFP4"),
-    ("qwen4", "nvidia/Qwen4-35B-A3B-NVFP4"),
+    ("qwen4-nvfp4", "nvidia/Qwen4-35B-A3B-NVFP4"),
     ("qwen4-fp4local", "nvidia/Qwen4-35B-A3B-FP4-Local"),
 ];
 
@@ -109,8 +109,8 @@ fn the_container_image_section_matches_the_release_and_the_recipe() {
         format!("\nIMAGE=ghcr.io/salient-data/dgxer:{rel}\n"),
         "\ndocker run --rm --entrypoint tar \"$IMAGE\" -C /opt/dgxer/host -ch . | tar x -C dgxer\n".to_string(),
         format!("\nhf download {repo} --revision {rev}\n"),
-        "\nbin/dgxer prepare --backend container --image \"$IMAGE\" --recipe qwen4\n".to_string(),
-        "\nbin/dgxer start --backend container --image \"$IMAGE\" --recipe qwen4 --detach\n".to_string(),
+        "\nbin/dgxer prepare --backend container --image \"$IMAGE\" --recipe qwen4-nvfp4\n".to_string(),
+        "\nbin/dgxer start --backend container --image \"$IMAGE\" --recipe qwen4-nvfp4 --detach\n".to_string(),
         format!("`ghcr.io/salient-data/dgxer:{rel}-sources`"),
     ] {
         assert!(section.contains(&want), "the section lacks {want:?}");

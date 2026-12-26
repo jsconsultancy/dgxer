@@ -7,6 +7,8 @@
 //! strings, EOS, the reasoning split, tool-call grammar and parsing,
 //! cancellation, 400s), not model quality.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +45,7 @@ fn fixture_script(reply: &str) -> Option<Fixture> {
 
 fn fixture(d: &std::path::Path, tok: &Tokenizer, mode: MockMode, delay_ms: u64) -> Option<Fixture> {
     let engine = dgx_server::mock_engine(tok, mode, Duration::from_millis(delay_ms)).unwrap();
-    let state = dgx_server::app_state(d, engine.clone(), "qwen3.8-flash-next", 262_144).unwrap();
+    let state = common::app_state_thinking_off(d, engine.clone(), "qwen3.8-flash-next", 262_144).unwrap();
     Some(Fixture { app: dgx_server::api::router(state), engine })
 }
 
@@ -130,6 +132,79 @@ async fn auto_tool_call_is_parsed_and_typed() {
     assert_eq!(r["choices"][0]["message"]["content"], "I'll read it.\n\n");
 }
 
+/// A web page can point its own name at this machine. Without a key, a request under such a name is refused on every
+/// route before the engine sees it; the machine's address and names work. With a key the name does not matter.
+#[tokio::test]
+async fn a_server_without_a_key_refuses_unknown_host_names() {
+    let Some(f) = fixture_script("ready") else { return eprintln!("no checkpoint; skipped") };
+    let hosts = || dgx_server::auth::HostNames::new(Some("spark-12ab"), "0.0.0.0", "models.example").unwrap();
+    let open = dgx_server::auth::guard(f.app.clone(), None, hosts());
+    let keyed = dgx_server::auth::guard(f.app.clone(), Some("k".into()), hosts());
+    let send = |app: axum::Router, path: &'static str, host: Option<&'static str>| async move {
+        let body = json!({"messages": user("x"), "max_tokens": 50});
+        let mut r = Request::post(path).header("content-type", "application/json").header("authorization", "Bearer k");
+        if let Some(h) = host {
+            r = r.header("host", h);
+        }
+        let resp = app.oneshot(r.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = resp.status();
+        (status, String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned())
+    };
+    for host in ["192.168.1.20:8011", "[::1]:8011", "localhost:8011", "spark-12ab:8011", "spark-12ab.local:8011", "models.example"] {
+        let (s, b) = send(open.clone(), "/v1/chat/completions", Some(host)).await;
+        assert_eq!(s, StatusCode::OK, "{host}: {b}");
+    }
+    assert_eq!(send(open.clone(), "/v1/chat/completions", None).await.0, StatusCode::OK);
+    for path in ["/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses", "/tokenize", "/health"] {
+        let (s, b) = send(open.clone(), path, Some("other.example:8011")).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}: {b}");
+        assert!(b.contains("allowed_hosts") && b.contains("other.example"), "{path}: {b}");
+        assert_eq!(b.contains("permission_error"), path.starts_with("/v1/messages"), "{path}: {b}");
+    }
+    assert_eq!(send(keyed, "/v1/chat/completions", Some("other.example:8011")).await.0, StatusCode::OK);
+}
+
+/// Nested JSON text over the limit, in what the model writes and in the history that a client sends back, is a string or an
+/// error of the request, on every route that reads it.
+#[tokio::test]
+async fn nested_json_text_is_a_string_or_an_error() {
+    const DEPTH: usize = 100_000;
+    // Closed, cut before its end, and objects (fewer, because the whole reply must fit max_tokens).
+    let texts = [format!("{}{}", "[".repeat(DEPTH), "]".repeat(DEPTH)), "[".repeat(DEPTH), format!("{}1{}", r#"{"a":"#.repeat(DEPTH / 4), "}".repeat(DEPTH / 4))];
+    let schema = json!({"type": "object", "properties": {"rows": {"type": "array"}}});
+    let tools = json!([{"type": "function", "function": {"name": "save", "parameters": schema}}]);
+    for deep in &texts {
+        // The model writes it.
+        let reply = format!("<tool_call>\n<function=save>\n<parameter=rows>\n{deep}\n</parameter>\n</function>\n</tool_call>");
+        let Some(f) = fixture_script(&reply) else { return eprintln!("no checkpoint; skipped") };
+        for stream in [false, true] {
+            let w = whole_reply(&f.app, json!({"messages": user("x"), "tools": tools, "max_tokens": 250_000}), stream).await;
+            assert_eq!(w.calls.len(), 1, "stream {stream}");
+            let given: Value = serde_json::from_str(&w.calls[0].1).unwrap();
+            let kept = given["rows"].as_str().unwrap_or_default();
+            assert!(kept == deep, "stream {stream}: sent {} bytes, kept {}: {:.80}", deep.len(), kept.len(), given["rows"].to_string());
+        }
+        // A client sends it back as a call's arguments.
+        let f = fixture_script("ready").unwrap();
+        let arguments = format!(r#"{{"rows": {deep}}}"#);
+        let call = json!({"id": "c1", "type": "function", "function": {"name": "save", "arguments": arguments}});
+        let messages = json!([{"role": "user", "content": "x"}, {"role": "assistant", "content": null, "tool_calls": [call]},
+                              {"role": "tool", "tool_call_id": "c1", "content": "ok"}]);
+        let input = json!([{"role": "user", "content": "x"}, {"type": "function_call", "call_id": "c1", "name": "save", "arguments": arguments},
+                           {"type": "function_call_output", "call_id": "c1", "output": "ok"}]);
+        for (path, body) in [
+            ("/v1/chat/completions", json!({"messages": messages, "max_tokens": 50})),
+            ("/v1/responses", json!({"input": input, "max_output_tokens": 50})),
+            ("/tokenize", json!({"messages": messages})),
+        ] {
+            let (s, r) = post(&f.app, path, body).await;
+            assert!(!s.is_server_error(), "{path}: {s} {}", r.to_string().chars().take(300).collect::<String>());
+            let (s, _) = post(&f.app, "/v1/chat/completions", json!({"messages": user("x"), "max_tokens": 50})).await;
+            assert_eq!(s, StatusCode::OK, "after {path}");
+        }
+    }
+}
+
 /// The calls' names, the visible text and the finish reason of a chat reply, streamed or not.
 async fn chat_calls(app: &axum::Router, mut body: Value, stream: bool) -> (Vec<String>, String, String) {
     body["stream"] = json!(stream);
@@ -198,6 +273,31 @@ async fn a_shortened_tool_name_is_never_a_call() {
     for stream in [false, true] {
         let got = chat_calls(&bare.app, json!({"messages": user("x"), "tools": weather_tools()}), stream).await;
         assert_eq!(got, (vec![], String::new(), "stop".to_string()), "stream {stream}");
+    }
+}
+
+/// The end token and the call markers are tokens, not text of the reply: a stop string that is only a part of their
+/// spelling does not match in them. The reply is whole and ends for the reason it ended.
+#[tokio::test]
+async fn a_stop_string_does_not_match_inside_the_end_token_or_a_call_marker() {
+    let Some(f) = fixture_script("ready") else { return eprintln!("no checkpoint; skipped") };
+    for stop in ["end", ">", "|", "_", "<", "<|im", "ready<", "y<|im_end|"] {
+        for stream in [false, true] {
+            let got = chat_calls(&f.app, json!({"messages": user("x"), "max_tokens": 50, "stop": [stop]}), stream).await;
+            assert_eq!(got, (vec![], "ready".to_string(), "stop".to_string()), "stop {stop:?}, stream {stream}");
+        }
+        let (_, r) = post(&f.app, "/v1/chat/completions", json!({"messages": user("x"), "max_tokens": 50, "stop": [stop]})).await;
+        assert!(r["choices"][0]["stop_reason"] != json!(stop), "stop {stop:?}: {r}");
+        let (_, r) = post(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 50, "messages": user("x"), "stop_sequences": [stop]})).await;
+        assert_eq!((&r["content"][0]["text"], &r["stop_reason"]), (&json!("ready"), &json!("end_turn")), "stop {stop:?}: {r}");
+    }
+    let f = fixture_script(&format!("{READ_CALL}\nDONE")).unwrap();
+    // "tool_call" stands in both markers and nowhere else in the reply.
+    for stop in ["tool_call", "<tool", "call>\n<"] {
+        for stream in [false, true] {
+            let (names, _, finish) = chat_calls(&f.app, json!({"messages": user("x"), "tools": weather_tools(), "stop": [stop]}), stream).await;
+            assert_eq!((names, finish.as_str()), (vec!["read_file".to_string()], "tool_calls"), "stop {stop:?}, stream {stream}");
+        }
     }
 }
 
@@ -607,8 +707,17 @@ async fn number_fields_of_a_tool_call_keep_value_and_type() {
     }
 }
 
+/// The events of a streamed reply, or the reply itself.
+fn events(r: Value) -> Vec<Value> {
+    match r["raw"].as_str() {
+        Some(raw) => raw.lines().filter_map(|l| l.strip_prefix("data: ")).map(|j| serde_json::from_str(j).unwrap()).collect(),
+        None => vec![r],
+    }
+}
+
 /// A call that the token limit cuts, at every token: its arguments hold only whole parameters, and no route calls it
-/// complete. Once `</function>` is there, the call is whole.
+/// complete. The arguments of a cut call are open JSON: they lack the closing brace. `/v1/messages` without a stream can only give a whole object, and leaves the call out. Once `</function>` is
+/// there, the call is whole.
 #[tokio::test]
 async fn a_call_cut_by_the_token_limit_is_never_complete() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
@@ -623,10 +732,25 @@ async fn a_call_cut_by_the_token_limit_is_never_complete() {
         for stream in [false, true] {
             let w = whole_reply(&f.app, json!({"messages": user("x"), "tools": weather_tools(), "max_tokens": n}), stream).await;
             assert_eq!(w.finish, "length", "limit {n}, stream {stream}");
+            let ok = |args: &str| match closed {
+                true => args == r#"{"path": "src/main.py", "max_lines": 20}"#,
+                false => ["{", r#"{"path": "src/main.py""#, r#"{"path": "src/main.py", "max_lines": 20"#].contains(&args),
+            };
             for (_, args) in &w.calls {
-                let ok = ["{}", r#"{"path": "src/main.py"}"#, r#"{"path": "src/main.py", "max_lines": 20}"#];
-                assert!(ok.contains(&args.as_str()), "limit {n}, stream {stream}: {args}");
+                assert!(ok(args), "limit {n}, stream {stream}: {args}");
                 seen.insert(args.clone());
+            }
+            let body = json!({"model": "m", "max_tokens": n, "messages": user("x"), "stream": stream,
+                              "tools": [{"name": "read_file", "input_schema": read["parameters"]}]});
+            let (s, r) = post(&f.app, "/v1/messages", body).await;
+            assert_eq!(s, StatusCode::OK, "{r}");
+            if stream {
+                let args: Vec<String> = events(r).iter().filter_map(|e| Some(e["delta"]["partial_json"].as_str()?.to_string())).collect();
+                assert_eq!(args.len(), w.calls.len(), "limit {n}: {args:?}");
+                assert!(args.iter().all(|a| ok(a) || (closed && serde_json::from_str::<Value>(a).unwrap() == json!({"path": "src/main.py", "max_lines": 20}))), "limit {n}: {args:?}");
+            } else {
+                let calls: Vec<Value> = r["content"].as_array().unwrap().iter().filter(|b| b["type"] == "tool_use").map(|b| b["input"].clone()).collect();
+                assert_eq!(calls, if closed { vec![json!({"path": "src/main.py", "max_lines": 20})] } else { vec![] }, "limit {n}");
             }
             let body = json!({"input": "x", "max_output_tokens": n, "stream": stream,
                               "tools": [{"type": "function", "name": "read_file", "parameters": read["parameters"]}]});
@@ -639,10 +763,43 @@ async fn a_call_cut_by_the_token_limit_is_never_complete() {
             assert_eq!(end["status"], "incomplete", "limit {n}, stream {stream}");
             for item in end["output"].as_array().unwrap().iter().filter(|i| i["type"] == "function_call") {
                 assert_eq!(item["status"], if closed { "completed" } else { "incomplete" }, "limit {n}, stream {stream}: {item}");
+                assert!(ok(item["arguments"].as_str().unwrap()), "limit {n}, stream {stream}: {item}");
             }
         }
     }
-    assert_eq!(seen.len(), 3, "the limits reach a call without, with one and with both parameters: {seen:?}");
+    assert_eq!(seen.len(), 4, "the limits reach a call without, with one and with both parameters, and the whole call: {seen:?}");
+}
+
+/// Two calls, cut at every token: the first one is whole from its `</function>` on, also when the limit cuts the second one
+/// inside its name or before it, so that it is not in the reply.
+#[tokio::test]
+async fn a_whole_call_stays_whole_when_the_next_one_is_cut() {
+    let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();
+    let call = |p: &str| format!("<tool_call>\n<function=read_file>\n<parameter=path>\n{p}\n</parameter>\n</function>\n</tool_call>\n");
+    let script = call("a.txt") + &call("b.txt");
+    let f = fixture_script(&script).unwrap();
+    let read = &weather_tools()[1]["function"];
+    let (mut one, mut two) = (0, 0);
+    let ids = tok.encode(&script);
+    for n in 1..=ids.len() {
+        let whole = tok.decode(&ids[..n]).matches("</function>").count();
+        for stream in [false, true] {
+            let w = whole_reply(&f.app, json!({"messages": user("x"), "tools": weather_tools(), "max_tokens": n}), stream).await;
+            assert_eq!(w.calls.iter().filter(|c| c.1.ends_with('}')).count(), whole, "limit {n}, stream {stream}: {w:?}");
+            assert!(w.calls.iter().take(whole).all(|c| c.1.ends_with('}')) && w.calls.len() <= whole + 1, "limit {n}, stream {stream}: {w:?}");
+            let body = json!({"input": "x", "max_output_tokens": n, "stream": stream, "tools": [{"type": "function", "name": "read_file", "parameters": read["parameters"]}]});
+            let (s, r) = post(&f.app, "/v1/responses", body).await;
+            assert_eq!(s, StatusCode::OK, "{r}");
+            let end = events(r).pop().unwrap();
+            let end = if stream { &end["response"] } else { &end };
+            let status: Vec<&str> = end["output"].as_array().unwrap().iter().filter(|i| i["type"] == "function_call").map(|i| i["status"].as_str().unwrap()).collect();
+            assert_eq!((status.len(), status.iter().filter(|s| **s == "completed").count()), (w.calls.len(), whole), "limit {n}, stream {stream}: {status:?}");
+            one += usize::from(whole == 1 && w.calls.len() == 1);
+            two += usize::from(whole == 1 && w.calls.len() == 2);
+        }
+    }
+    assert!(one > 2 && two > 2, "limits before the second call's name ends: {one}, after it: {two}");
 }
 
 #[tokio::test]
@@ -754,14 +911,29 @@ async fn a_body_that_is_not_json_gets_the_error_envelope_on_every_route() {
             }
         }
     }
-    // The OpenAI routes ask for the JSON content type; the refusal is JSON too.
-    let req = axum::http::Request::post("/v1/completions").header("content-type", "text/plain").body(axum::body::Body::from("{}")).unwrap();
-    let res = tower::ServiceExt::oneshot(f.app.clone(), req).await.unwrap();
-    let status = res.status();
-    let text = String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
-    let code = serde_json::from_str::<Value>(&text).ok().map(|v| v["error"]["code"].clone());
-    if status != StatusCode::UNSUPPORTED_MEDIA_TYPE || code != Some(json!(415)) {
-        faults.push(format!("text/plain: {status} {text}"));
+    // Every POST route asks for the JSON content type, and the refusal is JSON too. The body is a good request, so the type alone decides.
+    let good = json!({"model": "m", "max_tokens": 5, "prompt": "x", "input": "x", "tokens": [1], "messages": [{"role": "user", "content": "x"}]}).to_string();
+    for path in ["/v1/chat/completions", "/v1/completions", "/tokenize", "/detokenize", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens"] {
+        for kind in [Some("text/plain"), Some("application/x-www-form-urlencoded"), Some("multipart/form-data; boundary=x"), Some("text/plain; a=application/json"), None] {
+            let mut req = axum::http::Request::post(path);
+            if let Some(k) = kind {
+                req = req.header("content-type", k);
+            }
+            let res = tower::ServiceExt::oneshot(f.app.clone(), req.body(axum::body::Body::from(good.clone())).unwrap()).await.unwrap();
+            let status = res.status();
+            let text = String::from_utf8(axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+            let message = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+            if status != StatusCode::UNSUPPORTED_MEDIA_TYPE || !message.is_some_and(|m| m.contains("application/json")) {
+                faults.push(format!("{path} {kind:?}: {status} {text}"));
+            }
+        }
+        for kind in ["application/json; charset=utf-8", "Application/JSON"] {
+            let req = axum::http::Request::post(path).header("content-type", kind).body(axum::body::Body::from(good.clone())).unwrap();
+            let status = tower::ServiceExt::oneshot(f.app.clone(), req).await.unwrap().status();
+            if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                faults.push(format!("{path} {kind}: refused"));
+            }
+        }
     }
     assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
@@ -792,7 +964,14 @@ async fn reasoning_effort_is_validated() {
         assert_eq!(s.as_u16(), want, "{effort}: {r}");
         let body = json!({"messages": user("hi"), "max_tokens": 4, "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": effort}});
         let (s, _) = post(&f.app, "/v1/chat/completions", body).await;
-        let want_kw = if ["low", "medium", "xhigh"].contains(&effort) { 200 } else { 400 };
+        // Qwen4 takes every name of its table here too; "none" means off, which conflicts with enable_thinking.
+        let want_kw = if common::qwen4(&ckpt().unwrap()) {
+            if ["bogus", "none"].contains(&effort) { 400 } else { 200 }
+        } else if ["low", "medium", "xhigh"].contains(&effort) {
+            200
+        } else {
+            400
+        };
         assert_eq!(s.as_u16(), want_kw, "chat_template_kwargs {effort}");
     }
 }

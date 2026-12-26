@@ -18,8 +18,9 @@
 //!   input on (`--vision`, [`crate::vision`]), an image block with a `base64`
 //!   source (or a `url` source holding a `data:` URI) is kept as a chat image
 //!   part instead; a remote `url` source or a `file` source is a 400. Such a
-//!   request is counted by `count_tokens` and answered 501 by `/v1/messages`
-//!   until the vision tower is built.
+//!   request is counted by `count_tokens`; `/v1/messages` answers it 501 when
+//!   the engine takes no pictures, else they are read. A video or audio block is not read: in
+//!   a `tool_result` it becomes a note, anywhere else it is a 400.
 //! * Assistant `text` blocks become the content, `tool_use` blocks the tool
 //!   calls, and `thinking` blocks the message's `reasoning_content`, which the
 //!   chat template renders inside `<think>` as it does any prior reasoning;
@@ -59,7 +60,6 @@
 //! whose `signature` is the placeholder [`THINKING_SIGNATURE`]. Errors use
 //! the Anthropic envelope `{"type": "error", "error": {"type", "message"}}`.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -67,14 +67,13 @@ use std::time::Duration;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{StatusCode, Uri};
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::Sse;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, oneshot};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::oneshot;
 
-use crate::api::{ApiError, AppState, ChatPrep, ChatRun, Outcome, REASONING_EFFORTS, ToolChoice, drive, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
+use crate::api::{ApiError, AppState, ChatPrep, ChatRun, LeftOut, Outcome, REASONING_EFFORTS, ToolChoice, audio_or_video, check_no_audio_or_video, drive, listed, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
 use crate::engine::FinishReason;
 use crate::parser::{Delta, ParsedCall};
 use crate::vision::{self, ContentPiece};
@@ -114,7 +113,7 @@ impl AnthropicError {
 impl From<ApiError> for AnthropicError {
     fn from(e: ApiError) -> Self {
         let kind = match e.status {
-            StatusCode::BAD_REQUEST => "invalid_request_error",
+            StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE => "invalid_request_error",
             StatusCode::NOT_FOUND => "not_found_error",
             StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
             StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
@@ -208,7 +207,7 @@ fn image_part(b: &Value, at: &str) -> Result<Value> {
 fn media_piece(b: &Value, at: &str, images: bool) -> Result<ContentPiece> {
     match block_type(b) {
         "image" if images => Ok(ContentPiece::Image(image_part(b, at)?)),
-        t => Ok(ContentPiece::Text(omitted(t))),
+        t => Ok(ContentPiece::Text(omitted(audio_or_video(b).unwrap_or(t), images))),
     }
 }
 
@@ -243,6 +242,7 @@ fn tool_result_content(b: &Value, at: &str, images: bool) -> Result<Value> {
 fn chat_messages(req: &Map<String, Value>, generation: bool, images: bool) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     if let Some(sys) = req.get("system") {
+        check_no_audio_or_video(Some(sys), "system", images).map_err(AnthropicError::invalid)?;
         let text = system_text(sys)?;
         if !text.is_empty() {
             out.push(json!({"role": "system", "content": text}));
@@ -255,6 +255,8 @@ fn chat_messages(req: &Map<String, Value>, generation: bool, images: bool) -> Re
     for (i, m) in messages.iter().enumerate() {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         let content = m.get("content").unwrap_or(&Value::Null);
+        // Tool results hold theirs one level down, where it becomes a note.
+        check_no_audio_or_video(Some(content), &format!("messages.{i}.content"), images).map_err(AnthropicError::invalid)?;
         match (role, content) {
             ("user" | "assistant", Value::String(s)) => out.push(json!({"role": role, "content": s})),
             ("user", Value::Array(blocks)) => user_blocks(blocks, i, &mut out, images)?,
@@ -409,10 +411,19 @@ fn check_tool_use_inputs(req: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
+/// What the request's tool results lose ([`LeftOut`]).
+fn left_out_of_tool_results(req: &Map<String, Value>, images: bool) -> LeftOut {
+    let mut left_out = LeftOut::default();
+    for result in listed(req.get("messages")).flat_map(|m| listed(m.get("content"))).filter(|b| block_type(b) == "tool_result") {
+        listed(result.get("content")).for_each(|b| left_out.count(b, images));
+    }
+    left_out
+}
+
 /// The Anthropic request as an OpenAI chat request body for
 /// [`crate::api::submit_chat`] / [`crate::api::render_chat`]; `generation`
 /// as in [`chat_messages`].
-fn chat_body(st: &AppState, req: &Map<String, Value>, generation: bool) -> Result<Value> {
+pub(crate) fn chat_body(st: &AppState, req: &Map<String, Value>, generation: bool) -> Result<Value> {
     let mut body = Map::new();
     check_tool_use_inputs(req)?;
     body.insert("messages".into(), Value::Array(chat_messages(req, generation, st.cfg.vision.enabled)?));
@@ -475,6 +486,7 @@ fn chat_body(st: &AppState, req: &Map<String, Value>, generation: bool) -> Resul
             body.insert(k.into(), v.clone());
         }
     }
+    left_out_of_tool_results(req, st.cfg.vision.enabled).log();
     Ok(Value::Object(body))
 }
 
@@ -557,13 +569,21 @@ fn tool_use_block(c: &ParsedCall) -> Value {
     json!({"type": "tool_use", "id": format!("toolu_{}", random_hex()), "name": c.name, "input": input})
 }
 
-fn stop_reason(out: &Outcome, tool_use: bool) -> (&'static str, Value) {
+/// `full`: the answer ended because the context was full, not at the request's own max_tokens ([`context_is_full`]).
+fn stop_reason(out: &Outcome, tool_use: bool, full: bool) -> (&'static str, Value) {
     match (out.finish, &out.stop_reason) {
+        (FinishReason::Length, _) if full => ("model_context_window_exceeded", Value::Null),
         (FinishReason::Length, _) => ("max_tokens", Value::Null),
         _ if tool_use => ("tool_use", Value::Null),
         (FinishReason::Stop, Some(Value::String(s))) => ("stop_sequence", json!(s)),
         _ => ("end_turn", Value::Null),
     }
+}
+
+/// The answer took all the `room` that the prompt left in the context, and the request asked for more. An answer can also end
+/// before that without having reached max_tokens, when the page pool is full; that is not the context's end.
+fn context_is_full(max_tokens: u64, room: usize, completion: usize) -> bool {
+    max_tokens > room as u64 && completion >= room
 }
 
 /// Anthropic usage: `input_tokens` counts the prompt tokens the engine
@@ -576,7 +596,10 @@ fn usage(prompt_len: usize, cached: usize, output: usize) -> Value {
 
 // ── /v1/messages ─────────────────────────────────────────────────────────────
 
-pub async fn messages(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn messages(State(st): State<Arc<AppState>>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
+    if let Err(e) = crate::api::require_json(&headers) {
+        return AnthropicError::from(e).into_response();
+    }
     match messages_inner(st, body).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
@@ -604,20 +627,25 @@ fn budget_tokens(req: &Map<String, Value>) -> Result<Option<u32>> {
 async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     let req = parse_body(&body)?;
-    match req.get("max_tokens") {
-        Some(v) if v.as_u64().is_some_and(|n| n >= 1) => {}
+    let max_tokens = match req.get("max_tokens") {
         None | Some(Value::Null) => return Err(AnthropicError::invalid("max_tokens: Field required")),
-        Some(v) => return Err(AnthropicError::invalid(format!("max_tokens: must be an integer of at least 1, got {v}"))),
-    }
+        Some(v) => match v.as_u64().filter(|n| *n >= 1) {
+            Some(n) => n,
+            None => return Err(AnthropicError::invalid(format!("max_tokens: must be an integer of at least 1, got {v}"))),
+        },
+    };
     let model = req.get("model").and_then(Value::as_str).unwrap_or(st.cfg.model_name.as_str()).to_string();
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
     // Rendering and tokenizing a long prompt takes seconds of CPU: on a blocking thread, not a runtime worker
     // (blocking thread). Its errors keep their HTTP status: no byte is sent before this returns.
     let st_b = st.clone();
+    let turn = st.prep_turn(body.len()).await?;
+    let (_here, left) = crate::intake::watch_client();
     let run = tokio::task::spawn_blocking(move || -> Result<ChatRun> {
+        let mut turn = turn;
         let st = st_b;
         let cbody = chat_body(&st, &req, true)?;
-        let mut prep = render_chat(&st, &cbody)?;
+        let mut prep = render_chat(&st, &cbody, st.cfg.max_model_len)?;
         if prep.thinking {
             prep.think_budget = budget_tokens(&req)?;
         }
@@ -625,12 +653,13 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             // Claude Code recognises this wording (and then compacts).
             return Err(AnthropicError::invalid(format!("prompt is too long: {} tokens > {} maximum", prep.prompt.len(), st.cfg.max_model_len - 1)));
         }
-        Ok(submit_chat(&st, &cbody, prep, true)?)
+        Ok(submit_chat(&st, &cbody, prep, true, &mut turn, left)?)
     })
     .await
     .map_err(crate::api::prep_join_error)??;
     let ChatRun { prep, handle, stops, opt, .. } = run;
     let prompt_len = prep.prompt.len();
+    let room = st.cfg.max_model_len.saturating_sub(prompt_len);
     let id = format!("msg_{}", random_hex());
 
     if !stream {
@@ -655,9 +684,10 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         if let Some(t) = parsed.content.as_deref().and_then(|t| LeadTrim::default().apply(t)) {
             content.push(json!({"type": "text", "text": t}));
         }
-        let calls: Vec<Value> = if emits_calls(&prep) { parsed.tool_calls.unwrap_or_default().iter().map(tool_use_block).collect() } else { Vec::new() };
-        let (reason, seq) = stop_reason(&out, !calls.is_empty() && !out.stop_string_cut_a_call(&sp));
-        content.extend(calls);
+        let calls = if emits_calls(&prep) { parsed.tool_calls.unwrap_or_default() } else { Vec::new() };
+        let (reason, seq) = stop_reason(&out, out.asks_for_calls(&sp, &calls), context_is_full(max_tokens, room, out.completion_tokens));
+        // `input` is a whole object, so it cannot say that a call is cut: such a call is left out.
+        content.extend(calls.iter().filter(|c| !c.cut).map(tool_use_block));
         let resp = json!({"id": id, "type": "message", "role": "assistant", "model": model, "content": content,
                           "stop_reason": reason, "stop_sequence": seq, "usage": usage(prompt_len, out.cached_tokens, out.completion_tokens)});
         return Ok(Json(resp).into_response());
@@ -715,11 +745,12 @@ async fn messages_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             return;
         }
         let d = sp.finish(&st2.qwen3, "");
+        let run = out.asks_for_calls(&sp, &d.tool_calls);
         if !w.delta(d) {
             return;
         }
         w.close();
-        let (reason, seq) = stop_reason(&out, w.calls_sent > 0 && !out.stop_string_cut_a_call(&sp));
+        let (reason, seq) = stop_reason(&out, w.calls_sent > 0 && run, context_is_full(max_tokens, room, out.completion_tokens));
         let md = json!({"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": seq},
                         "usage": usage(prompt_len, out.cached_tokens, out.completion_tokens)});
         w.tx.send_event("message_delta", md.to_string());
@@ -809,10 +840,11 @@ impl BlockWriter {
         for c in &d.tool_calls {
             let mut block = tool_use_block(c);
             let input = std::mem::replace(&mut block["input"], json!({}));
+            let input = if c.cut { c.sent_arguments().to_string() } else { input.to_string() };
             let Some(index) = self.start(block) else { return false };
             self.calls_sent += 1;
             let ok = self.send("content_block_delta", json!({"type": "content_block_delta", "index": index,
-                    "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}))
+                    "delta": {"type": "input_json_delta", "partial_json": input}}))
                 && self.send("content_block_stop", json!({"type": "content_block_stop", "index": index}));
             if !ok {
                 return false;
@@ -824,11 +856,19 @@ impl BlockWriter {
 
 // ── /v1/messages/count_tokens ────────────────────────────────────────────────
 
-pub async fn count_tokens(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn count_tokens(State(st): State<Arc<AppState>>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
+    if let Err(e) = crate::api::require_json(&headers) {
+        return AnthropicError::from(e).into_response();
+    }
     // Rendering and tokenizing on a blocking thread, not a runtime worker.
+    let turn = match st.prep_turn(body.len()).await {
+        Ok(t) => t,
+        Err(e) => return AnthropicError::from(e).into_response(),
+    };
     let run = move || -> Result<Response> {
+        let _turn = turn;
         let req = parse_body(&body)?;
-        let prep = render_chat(&st, &chat_body(&st, &req, false)?)?;
+        let prep = render_chat(&st, &chat_body(&st, &req, false)?, usize::MAX)?;
         Ok(Json(json!({"input_tokens": prep.prompt.len()})).into_response())
     };
     match tokio::task::spawn_blocking(run).await {

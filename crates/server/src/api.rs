@@ -49,31 +49,34 @@
 //!   carries the logprobs of the tokens behind its delta (chat:
 //!   `choices[].logprobs.content[]`; completions: the completions shape),
 //!   and the final chunk those of tokens no delta showed (such as the EOS).
-//! * Image input ([`crate::vision`]) is off by default: image, audio, video
-//!   and file parts become omitted notes. With `--vision`, image parts in
+//! * Image input ([`crate::vision`]) is off by default: image and file parts
+//!   become omitted notes (on Qwen4, image parts only; its chat route refuses
+//!   files). Video and audio parts are not read: in a tool result they become
+//!   a note, anywhere else they are a 400. With `--vision`, image parts in
 //!   user and tool messages are decoded, checked against the caps and counted
-//!   (`/tokenize` includes their tokens); a generation request with one gets
-//!   501 until the vision tower is built.
+//!   (`/tokenize` includes their tokens). A generation request with one goes
+//!   to an engine that takes pictures ([`Engine::pictures`]) with their
+//!   resized pixels; without such an engine it gets 501.
 
 use std::collections::VecDeque;
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, StatusCode};
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::Sse;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::engine::{Engine, EngineEvent, FinishReason, GenerateRequest, KvPool, Overloaded, RequestHandle, RequestId, SamplingParams, TokenLogprobs};
 use crate::grammar::{GrammarCompiler, GrammarMatcher, GrammarSpec};
+use crate::intake::{ClientLeft, watch_client};
 use crate::parser::{Delta, ParseOptions, Parsed, Qwen3Grammar, StreamParser};
+use crate::pictures::HostBudget;
+use crate::pixels::DecodePool;
 use crate::stop::{Piece, StopFilter};
 use crate::template::{ChatTemplate, messages_for_template, messages_for_template_qwen4, tools_for_template};
 use crate::tokenizer::{Detokenizer, Tokenizer};
@@ -188,12 +191,59 @@ pub struct AppState {
     /// request (render_chat_raw, /tokenize's prompt, /detokenize), so a test can show those steps run off the runtime
     /// workers. 0 at construction; no setting or flag reaches it (tests set it with [`AppState::set_prep_delay`]).
     pub prep_delay_ms: AtomicU64,
+    /// Held while a request with a body above [`LARGE_BODY_BYTES`] is rendered and tokenized: one at a time, because each
+    /// needs many times its size in memory.
+    pub large_prep: Arc<tokio::sync::Semaphore>,
+    /// The places of such requests, the one at work included ([`LARGE_PLACES`]): each holds its body in memory.
+    pub large_places: Arc<tokio::sync::Semaphore>,
+    /// Where the pictures of a request are decoded, when the engine takes pictures ([`Engine::pictures`]).
+    pub decode_pool: DecodePool,
+    /// The host memory of all decoded pictures that the engine has not used yet (2 GiB).
+    pub picture_memory: HostBudget,
+    /// How long a request waits for its share of [`AppState::picture_memory`] and for its turns in
+    /// [`AppState::decode_pool`], in all, before a 503 (60 s).
+    pub picture_wait: Duration,
+}
+
+/// See [`AppState::large_prep`].
+const LARGE_BODY_BYTES: usize = 8 << 20;
+/// See [`AppState::large_places`].
+pub(crate) const LARGE_PLACES: usize = 8;
+
+/// The turn of one large request ([`AppState::prep_turn`]).
+pub(crate) struct PrepTurn {
+    turn: Option<tokio::sync::OwnedSemaphorePermit>,
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PrepTurn {
+    /// The prompt is made: the next large request may start on its own. The place stays, as this body is still in memory.
+    pub(crate) fn rendered(&mut self) {
+        self.turn.take();
+    }
 }
 
 impl AppState {
     /// Sets [`AppState::prep_delay_ms`] (tests only).
     pub fn set_prep_delay(&self, d: std::time::Duration) {
         self.prep_delay_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Waits for its turn when a body of `bytes` is large ([`AppState::large_prep`]). Keep the result until the prompt is
+    /// made, on the blocking thread too: that work goes on when the client leaves. A client that leaves here gives up its
+    /// place. When all places are taken the answer is 503 with `Retry-After`.
+    pub(crate) async fn prep_turn(&self, bytes: usize) -> Result<Option<PrepTurn>, ApiError> {
+        if bytes <= LARGE_BODY_BYTES {
+            return Ok(None);
+        }
+        let busy = || ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "too many very large requests at the same time; retry later".into(),
+            param: None,
+        };
+        let _place = self.large_places.clone().try_acquire_owned().map_err(|_| busy())?;
+        let _turn = self.large_prep.clone().acquire_owned().await.map_err(|_| busy())?;
+        Ok(Some(PrepTurn { turn: Some(_turn), _place }))
     }
 
     fn prep_pause(&self) {
@@ -233,6 +283,32 @@ mod grammar_error_tests {
         let e = ApiError::grammar(anyhow::Error::new(crate::grammar::CompileTimeout { after: std::time::Duration::from_secs(10) }));
         assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(e.message, "structured output: the grammar did not compile within 10 s; simplify it, or retry later");
+    }
+}
+
+#[cfg(test)]
+mod refusal_status_tests {
+    use super::*;
+    use crate::encoder_qwen4::{Settings, encode};
+
+    /// A request's own fault is a 400 and writes no log line. Picture counts that do not match the request's
+    /// pictures are the server's fault: a 500 with a log line.
+    #[test]
+    fn a_wrong_picture_count_is_a_server_error() {
+        let messages = [crate::pyjson::loads(r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}}]}"#).unwrap()];
+        let settings = Settings { pictures: Some(&[]), add_generation_prompt: true, ..Settings::default() };
+        let mut log = Vec::new();
+        let e = refusal_error(encode(&messages, None, &settings).unwrap_err(), &mut log);
+        assert_eq!(e.status, StatusCode::INTERNAL_SERVER_ERROR);
+        let message = "internal error: 1 picture parts, 0 picture token counts, 0 of them 0";
+        assert_eq!((e.message.as_str(), e.param), (message, None));
+        assert_eq!(String::from_utf8(log).unwrap(), format!("dgx-server: error: {message}\n"));
+
+        let mut log = Vec::new();
+        let off = Settings { pictures: None, ..settings };
+        let e = refusal_error(encode(&messages, None, &off).unwrap_err(), &mut log);
+        assert_eq!((e.status, e.param.as_deref()), (StatusCode::BAD_REQUEST, Some("messages")));
+        assert!(log.is_empty());
     }
 }
 
@@ -340,16 +416,33 @@ fn sse_response(rx: crate::stream_budget::SseBody) -> Response {
     Sse::new(open.chain(rx)).keep_alive(axum::response::sse::KeepAlive::new().interval(sse_ping())).into_response()
 }
 
+/// The answer to an encoder's [`Refusal`](crate::encoder_qwen4::Refusal): 400, or for the server's own fault 500
+/// with a line in `log`.
+fn refusal_error(r: crate::encoder_qwen4::Refusal, log: &mut impl std::io::Write) -> ApiError {
+    if r.class != crate::encoder_qwen4::RefusalClass::Internal {
+        return ApiError::bad_param(r.message, r.param);
+    }
+    // A log that cannot be written to does not change the answer.
+    let _ = writeln!(log, "dgx-server: error: {}", r.message);
+    ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: r.message, param: None }
+}
+
 /// A failed [`tokio::task::spawn_blocking`] of request preparation (a panic in it): 500.
 pub(crate) fn prep_join_error(e: tokio::task::JoinError) -> ApiError {
     ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: format!("request preparation failed: {e}"), param: None }
 }
 
 /// The tokens of a completion prompt, encoded on a blocking thread (a long prompt takes seconds of CPU, which on a
-/// runtime worker would stall the other connections' tasks there, keep-alives included).
+/// runtime worker would stall the other connections' tasks there, keep-alives included). A prompt over the context may
+/// come back cut, still over it.
 async fn encode_blocking(st: &Arc<AppState>, text: String) -> Result<Vec<u32>, ApiError> {
+    let turn = st.prep_turn(text.len()).await?;
     let st = st.clone();
-    tokio::task::spawn_blocking(move || st.tok.encode(&text)).await.map_err(prep_join_error)
+    let run = move || {
+        let _turn = turn;
+        st.tok.encode_up_to(&text, st.cfg.max_model_len)
+    };
+    tokio::task::spawn_blocking(run).await.map_err(prep_join_error)
 }
 
 /// Adds `Retry-After` to a 429 or 503 response.
@@ -469,11 +562,9 @@ async fn models(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({"object": "list", "data": [{
         "id": st.cfg.model_name, "object": "model", "created": now(), "owned_by": "dgxer",
         "root": st.cfg.model_name, "parent": null, "max_model_len": st.cfg.max_model_len,
-        // The checkpoint's vision tower is not built yet. With --vision the server
-        // parses and counts images but cannot generate from them (501), so this
-        // stays false; it becomes true once the server loads the vision tower
-        // and generates from images.
-        "vision": false,
+        // True when the engine takes pictures (it has a vision tower). Without one, `--vision` parses and counts
+        // images and a generation request with one gets 501.
+        "vision": st.engine.pictures().is_some(),
         "engine": st.engine.describe()}]}))
 }
 
@@ -509,6 +600,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> String {
     ) + &kv_wait_metrics(st.engine.kv_wait())
         + &st.engine.kv_pool().map_or(String::new(), kv_pool_metrics)
         + &robust_metrics(&st.engine.robust_counters())
+        + &st.engine.pictures().map_or(String::new(), |_| crate::pictures::metrics_text())
         + &crate::stream_budget::metrics_text()
 }
 
@@ -562,6 +654,8 @@ pub(crate) struct ChatPrep {
     /// The request's accepted images, in prompt order (vision on only; empty
     /// otherwise). Each span's `<|image_pad|>` tokens are in `prompt`.
     pub(crate) media: Vec<MediaSpan>,
+    /// The message and content index of each image in `media`, for errors.
+    pub(crate) media_places: Vec<(usize, usize)>,
     /// The client's thinking budget in tokens (`/v1/messages`
     /// `thinking.budget_tokens`, validated there; None elsewhere, and when
     /// thinking is off). See [`think_cap`].
@@ -572,7 +666,7 @@ pub(crate) struct ChatPrep {
 /// tokenizer) and rejects a prompt that fills the context. `raw`: the request
 /// body as received, when the route has it (Qwen4 reads numbers from it).
 fn prepare_chat(st: &AppState, body: &Value, raw: Option<&[u8]>) -> Result<ChatPrep, ApiError> {
-    let prep = render_chat_raw(st, body, raw)?;
+    let prep = render_chat_raw(st, body, raw, st.cfg.max_model_len)?;
     if prep.prompt.len() >= st.cfg.max_model_len {
         return Err(ApiError::bad(format!(
             "This model's maximum context length is {} tokens. However, your request has {} input tokens.",
@@ -583,10 +677,19 @@ fn prepare_chat(st: &AppState, body: &Value, raw: Option<&[u8]>) -> Result<ChatP
     Ok(prep)
 }
 
+/// The prompt ids of a chat request body as `/v1/chat/completions` and `/tokenize` render it, and for each picture,
+/// in prompt order, the index of its first `<|image_pad|>` id and how many there are.
+pub fn chat_prompt_with_pictures(st: &AppState, raw: &[u8]) -> Result<(Vec<u32>, Vec<(usize, usize)>), String> {
+    let body: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
+    let prep = prepare_chat(st, &body, Some(raw)).map_err(|e| e.message)?;
+    let pictures = prep.media.iter().map(|m| (m.offset, m.tokens)).collect();
+    Ok((prep.prompt, pictures))
+}
+
 /// [`prepare_chat`] without the context-length check (token counting), for a
-/// body built by the server (the Anthropic and Responses routes).
-pub(crate) fn render_chat(st: &AppState, body: &Value) -> Result<ChatPrep, ApiError> {
-    render_chat_raw(st, body, None)
+/// body built by the server (the Anthropic and Responses routes). `limit` as in [`render_chat_raw`].
+pub(crate) fn render_chat(st: &AppState, body: &Value, limit: usize) -> Result<ChatPrep, ApiError> {
+    render_chat_raw(st, body, None, limit)
 }
 
 /// The Qwen4 prompt of a chat request ([`qwen4_prompt`]).
@@ -595,6 +698,21 @@ pub struct Qwen4Prompt {
     pub segments: Vec<crate::encoder_qwen4::Segment>,
     /// Whether the generation starts inside a think block (effort other than "off").
     pub thinking: bool,
+    /// For each picture given to the encoder, in request order, the index of its segment
+    /// ([`crate::encoder_qwen4::Encoded::pictures`]).
+    pub pictures: Vec<usize>,
+}
+
+/// What the encoder does with a request's picture parts.
+#[derive(Debug, Clone, Copy)]
+enum Qwen4Pictures<'a> {
+    /// The encoder reads the messages as they are, and refuses a picture or video part.
+    Refused,
+    /// Image input is off: pictures, and the video and audio of tool results, become their omitted notes first
+    /// ([`note_pictures`]).
+    Noted,
+    /// Image input is on: the token count of each picture, in request order ([`qwen4_pictures`]).
+    Placed(&'a [usize]),
 }
 
 /// Qwen4's accepted `reasoning_effort` names and the encoder level each one becomes (v1.1).
@@ -641,10 +759,25 @@ pub fn qwen4_prompt(
     defaults: &Map<String, Value>,
     default_effort: DefaultEffort,
 ) -> Result<Qwen4Prompt, crate::encoder_qwen4::Refusal> {
+    qwen4_request_prompt(body, raw, defaults, default_effort, Qwen4Pictures::Refused)
+}
+
+/// [`qwen4_prompt`] with the pictures treated as `pictures` says.
+fn qwen4_request_prompt(
+    body: &Value,
+    raw: Option<&[u8]>,
+    defaults: &Map<String, Value>,
+    default_effort: DefaultEffort,
+    pictures: Qwen4Pictures,
+) -> Result<Qwen4Prompt, crate::encoder_qwen4::Refusal> {
     use crate::encoder_qwen4::{Refusal, RefusalClass, Settings, encode, shown};
     use crate::pyjson::{Py, loads};
     let bad = |class: RefusalClass, param: &'static str, m: String| Refusal { class, message: m, param };
-    let py = raw.and_then(|r| std::str::from_utf8(r).ok()).and_then(loads).unwrap_or_else(|| Py::from_json(body));
+    let mut py = raw.and_then(|r| std::str::from_utf8(r).ok()).and_then(loads).unwrap_or_else(|| Py::from_json(body));
+    if matches!(pictures, Qwen4Pictures::Noted) {
+        note_pictures(&mut py, body);
+    }
+    mark_unfinished_calls(&mut py);
     let Py::Dict(top) = &py else {
         return Err(bad(RefusalClass::Malformed, "messages", "the request body must be an object".into()));
     };
@@ -715,6 +848,10 @@ pub fn qwen4_prompt(
         reasoning_effort: effort,
         preserve_thinking: flag("preserve_thinking", preserve)?,
         add_generation_prompt: flag("add_generation_prompt", agp)?.unwrap_or(true),
+        pictures: match pictures {
+            Qwen4Pictures::Placed(counts) => Some(counts),
+            Qwen4Pictures::Refused | Qwen4Pictures::Noted => None,
+        },
     };
     let e = encode(messages, tools, &s).map_err(|mut r| {
         if r.class == RefusalClass::ThinkingConflict
@@ -724,7 +861,34 @@ pub fn qwen4_prompt(
         }
         r
     })?;
-    Ok(Qwen4Prompt { segments: e.segments, thinking: e.effort != "off" })
+    Ok(Qwen4Prompt { segments: e.segments, thinking: e.effort != "off", pictures: e.pictures })
+}
+
+/// Qwen4 with image input off: a message that holds pictures, or the video or audio of a tool result
+/// ([`chat_audio_and_video`] has refused those anywhere else), and no file, gets the content Qwen3.8's chat route
+/// gives it ([`text_only_message`]): one string, each such part its [`omitted`] note, the parts joined with blank
+/// lines. The parts are read from `body` and the content is replaced in `py`, so the rest of the request keeps
+/// Python's JSON semantics. A message with a file or a part Qwen3.8 refuses is left for the encoder.
+fn note_pictures(py: &mut crate::pyjson::Py, body: &Value) {
+    use crate::pyjson::Py;
+    let Py::Dict(top) = py else { return };
+    let Some((_, Py::List(messages))) = top.iter_mut().find(|(k, _)| k == "messages") else { return };
+    let Some(parsed) = body.get("messages").and_then(Value::as_array) else { return };
+    for (i, (m, p)) in messages.iter_mut().zip(parsed).enumerate() {
+        let Some(Value::Array(parts)) = p.get("content") else { continue };
+        let Ok(kinds) = part_kinds(i, parts) else { continue };
+        let mut media = kinds.iter().flatten().peekable();
+        if media.peek().is_none() || media.any(|k| *k == "file") {
+            continue;
+        }
+        let Ok(noted) = text_only_message(i, p, false) else { continue };
+        if let Py::Dict(m) = m
+            && let Some((_, content)) = m.iter_mut().find(|(k, _)| k == "content")
+            && let Some(text) = noted["content"].as_str()
+        {
+            *content = Py::Str(text.to_string());
+        }
+    }
 }
 
 /// Qwen3.8 only: refuse tool input that [`tools_for_template`] and [`messages_for_template`] would otherwise
@@ -787,6 +951,53 @@ pub(crate) fn validate_qwen38_tool_input(tools: &[Value], messages: &[Value]) ->
     Ok(unknown)
 }
 
+/// The arguments, as the model reads them, of a past call that was cut: `sent` is the beginning of a JSON object and ends
+/// too early. This server sends the arguments of a cut call like that ([`crate::parser::ParsedCall::sent_arguments`]), and a
+/// client may send them back in every later turn, with its own error as the call's result. The model gets what it had
+/// written under a name of its own, so that the call does not look like one that was made. None: whole or otherwise broken.
+fn unfinished_arguments(sent: &str) -> Option<String> {
+    let cut = sent.trim_start().starts_with('{') && serde_json::from_str::<serde::de::IgnoredAny>(sent).is_err_and(|e| e.is_eof());
+    cut.then(|| json!({"unfinished_arguments": sent}).to_string())
+}
+
+/// `messages` with the arguments of cut calls replaced ([`unfinished_arguments`]). None: there is none.
+fn with_unfinished_calls(messages: &[Value]) -> Option<Vec<Value>> {
+    let mut out = None;
+    for (i, m) in messages.iter().enumerate().filter(|(_, m)| m.get("role").and_then(Value::as_str) == Some("assistant")) {
+        for (j, c) in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            if let Some(a) = c.get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str).and_then(unfinished_arguments) {
+                out.get_or_insert_with(|| messages.to_vec())[i]["tool_calls"][j]["function"]["arguments"] = json!(a);
+            }
+        }
+    }
+    out
+}
+
+/// [`with_unfinished_calls`] on the request that Qwen4's encoder reads.
+fn mark_unfinished_calls(request: &mut crate::pyjson::Py) {
+    use crate::pyjson::Py;
+    fn field<'a>(v: &'a mut Py, k: &str) -> Option<&'a mut Py> {
+        match v {
+            Py::Dict(d) => d.iter_mut().find(|(x, _)| x == k).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    let Some(Py::List(messages)) = field(request, "messages") else { return };
+    for m in messages.iter_mut() {
+        if !matches!(field(m, "role"), Some(Py::Str(r)) if r == "assistant") {
+            continue;
+        }
+        let Some(Py::List(calls)) = field(m, "tool_calls") else { continue };
+        for c in calls {
+            if let Some(Py::Str(s)) = field(c, "function").and_then(|f| field(f, "arguments"))
+                && let Some(a) = unfinished_arguments(s)
+            {
+                *s = a;
+            }
+        }
+    }
+}
+
 /// A function tool `o` (at `at`, e.g. `tools[2]`) must carry a `function` object whose `name` is a non-empty string;
 /// else HTTP 400 naming the index and the form to send. Shared by both models' checks.
 fn check_function_tool(at: &str, o: &Map<String, Value>) -> Result<(), ApiError> {
@@ -823,8 +1034,9 @@ fn left_out_tools(tools: &[Value], idx: &[usize]) -> String {
     idx.iter().map(|&i| format!("tools[{i}] (type {})", tools[i]["type"])).collect::<Vec<_>>().join(", ")
 }
 
-/// [`render_chat`] for a body received as `raw`.
-pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -> Result<ChatPrep, ApiError> {
+/// [`render_chat`] for a body received as `raw`. Tokenizing may stop once the prompt has `limit` ids: the caller must
+/// refuse a prompt of `limit` ids or more, or pass `usize::MAX`.
+pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>, limit: usize) -> Result<ChatPrep, ApiError> {
     st.prep_pause();
     let messages = body.get("messages").and_then(Value::as_array).ok_or_else(|| ApiError::bad_param("messages is required", "messages"))?;
     if messages.is_empty() {
@@ -838,6 +1050,9 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -
     if st.cfg.chat_format == ChatFormat::Qwen4 {
         validate_qwen4_tools(&tools)?;
     }
+    // Qwen4 reads the messages from the request as received, and marks the cut calls there.
+    let marked = if st.cfg.chat_format == ChatFormat::Qwen38 { with_unfinished_calls(messages) } else { None };
+    let messages = marked.as_ref().unwrap_or(messages);
     if st.cfg.chat_format == ChatFormat::Qwen38 {
         let unknown = validate_qwen38_tool_input(&tools, messages)?;
         if !unknown.is_empty() {
@@ -873,18 +1088,39 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -
         return Err(ApiError::bad_param("When using `tool_choice`, `tools` must be set.", "tool_choice"));
     }
     let include_reasoning = body.get("include_reasoning").and_then(Value::as_bool).unwrap_or(true);
+    let left_out = chat_audio_and_video(messages, st.vision.is_some())?;
     // Qwen4: the encoder's segments, each tokenized under its own flag; no chat template,
-    // Qwen4's own effort table ([`QWEN4_EFFORT_MAP`], in qwen4_prompt), no media handling (image and video parts
-    // are refused, D1).
+    // Qwen4's own effort table ([`QWEN4_EFFORT_MAP`], in qwen4_prompt). With image input off, pictures and the video
+    // and audio of tool results become their notes ([`note_pictures`]); with it on, the pictures of user and tool
+    // messages are read and placed, and other media parts are notes.
     if st.cfg.chat_format == ChatFormat::Qwen4 {
-        let q = qwen4_prompt(body, raw, &st.cfg.default_template_kwargs, st.cfg.qwen4_default_effort)
-            .map_err(|r| ApiError::bad_param(r.message, r.param))?;
-        let prompt = st.tok.encode_segments(&q.segments).map_err(|e| ApiError {
+        let read = match &st.vision {
+            Some(_) => Some(qwen4_pictures(messages, &st.cfg.vision)?),
+            None => None,
+        };
+        let counts: Option<Vec<usize>> = read.as_ref().map(|r| r.iter().map(|(m, _)| m.tokens).collect());
+        let pictures = counts.as_deref().map_or(Qwen4Pictures::Noted, Qwen4Pictures::Placed);
+        let q = qwen4_request_prompt(body, raw, &st.cfg.default_template_kwargs, st.cfg.qwen4_default_effort, pictures)
+            .map_err(|r| refusal_error(r, &mut std::io::stderr()))?;
+        // The pictures' data is in request order, the prompt's segments need not be: put the data in prompt order.
+        let mut placed: Vec<(usize, PlacedPicture)> = q.pictures.iter().copied().zip(read.unwrap_or_default()).collect();
+        placed.sort_by_key(|&(at, _)| at);
+        let segments: Vec<(usize, usize)> = placed.iter().map(|(at, (m, _))| (*at, m.tokens)).collect();
+        let (prompt, offsets) = st.tok.encode_segments_with_pictures(&q.segments, &segments, limit).map_err(|e| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("encoding the prompt segments failed: {e}"),
             param: None,
         })?;
-        return Ok(ChatPrep { prompt, thinking: q.thinking, tools, tool_choice, include_reasoning, media: Vec::new(), think_budget: None });
+        let (mut media, media_places): (Vec<MediaSpan>, Vec<(usize, usize)>) = placed.into_iter().map(|(_, picture)| picture).unzip();
+        for (m, o) in media.iter_mut().zip(offsets) {
+            m.offset = o;
+        }
+        // A prompt of `limit` ids or more may be cut short; the caller refuses it.
+        if prompt.len() < limit {
+            check_placed_pictures(&st.tok, &prompt, &media)?;
+        }
+        left_out.log();
+        return Ok(ChatPrep { prompt, thinking: q.thinking, tools, tool_choice, include_reasoning, media, media_places, think_budget: None });
     }
     let effort = match body.get("reasoning_effort") {
         None | Some(Value::Null) => None,
@@ -914,21 +1150,24 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -
         }
     }
     let thinking = kw.get("enable_thinking").and_then(Value::as_bool).unwrap_or(true);
-    let (msgs, mut media) = match &st.vision {
+    let (msgs, media, media_places) = match &st.vision {
         Some(_) => vision_content(messages, &st.cfg.vision)?,
-        None => (text_only_content(messages)?, Vec::new()),
+        None => (text_only_content(messages)?, Vec::new(), Vec::new()),
     };
     let (msgs, tmpl_tools) = match st.cfg.chat_format {
         ChatFormat::Qwen38 => (messages_for_template(&msgs), (!tools.is_empty()).then(|| tools_for_template(&tools))),
         // Qwen4: arguments normalised as Qwen's encoder reads them, tools as sent.
         ChatFormat::Qwen4 => (messages_for_template_qwen4(&msgs), (!tools.is_empty()).then(|| Value::Array(tools.clone()))),
     };
+    // The template's messages can stand in another order than the request's: the pictures follow them.
+    let media_places = in_prompt_order(&msgs, media_places);
+    let mut media = in_prompt_order(&msgs, media);
     // The request's own text is encoded as plain text, not as control tokens (segment.rs). A request whose
     // strings hold no control spelling renders and encodes as a whole, exactly as before.
     let mask = {
         let mut inputs = vec![&msgs];
         inputs.extend(tmpl_tools.as_ref());
-        crate::segment::Masker::new(&st.tok.control_strings(), &inputs)
+        crate::segment::Masker::new(&st.tok.control_strings(), &inputs).map_err(|e| ApiError::bad_param(e.to_string(), "messages"))?
     };
     let (msgs, tmpl_tools) = match &mask {
         Some(m) => (m.mask_messages(&msgs), tmpl_tools.as_ref().map(|t| m.mask_tools(t))),
@@ -941,11 +1180,11 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -
     };
     let prompt = match &st.vision {
         // A request with images renders with the sentinel template; every other
-        // request renders exactly as with vision off.
+        // request renders with the chat template, as with vision off.
         Some(v) if !media.is_empty() => {
             let text = v.template.render(&msgs, tmpl_tools.as_ref(), &kw).map_err(|e| ApiError::bad(e.0))?;
             let counts: Vec<usize> = media.iter().map(|m| m.tokens).collect();
-            let (prompt, offsets) = st.tok.encode_with_media_masked(&text, &v.sentinel, &counts, mask.as_ref()).map_err(|e| ApiError {
+            let (prompt, offsets) = st.tok.encode_with_media_masked(&text, &v.sentinel, &counts, mask.as_ref(), limit).map_err(|e| ApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!("placing the request's images in the prompt failed: {e}"),
                 param: None,
@@ -958,34 +1197,103 @@ pub(crate) fn render_chat_raw(st: &AppState, body: &Value, raw: Option<&[u8]>) -
         _ => {
             let text = st.template.render(&msgs, tmpl_tools.as_ref(), &kw).map_err(|e| ApiError::bad(e.0))?;
             match &mask {
-                Some(m) => st.tok.encode_masked(&text, m).map_err(encode_err)?,
-                None => st.tok.encode(&text),
+                Some(m) => st.tok.encode_masked(&text, m, limit).map_err(encode_err)?,
+                None => st.tok.encode_up_to(&text, limit),
             }
         }
     };
-    Ok(ChatPrep { prompt, thinking, tools, tool_choice, include_reasoning, media, think_budget: None })
+    left_out.log();
+    Ok(ChatPrep { prompt, thinking, tools, tool_choice, include_reasoning, media, media_places, think_budget: None })
 }
 
-/// The text that stands in for content the text-only model cannot read (an
-/// image, audio, a document), on both APIs. Rejecting it instead would fail
-/// every later turn, since clients resend the history.
-pub(crate) fn omitted(kind: &str) -> String {
+/// What this server takes, as the notes and errors for video and audio word it; `images`: image input is on.
+fn accepted(images: bool) -> &'static str {
+    if images { "text and images" } else { "text only" }
+}
+
+/// The text that stands in for content the model is not given, on all routes: an image where pictures are not read, a
+/// document or a file, and the video or audio of a tool result. A client resends its history, so refusing a tool's
+/// result would fail every later turn. `images`: image input is on, and the note says what the server does read.
+pub(crate) fn omitted(kind: &str, images: bool) -> String {
     match kind {
-        "image" | "document" | "audio" | "video" | "file" => format!("[{kind} omitted: this server's model reads text only]"),
+        "audio" | "video" => format!("[{kind} omitted: this server accepts {}]", accepted(images)),
+        "document" | "file" if images => format!("[{kind} omitted: this server accepts {}]", accepted(images)),
+        // With image input on, the pictures of user messages and tool results are read, so this one stood elsewhere.
+        "image" if images => "[image omitted: this server reads images in user messages and tool results]".into(),
+        "image" | "document" | "file" => format!("[{kind} omitted: this server's model reads text only]"),
         t => format!("[{t} block omitted]"),
     }
+}
+
+/// `"audio"` or `"video"` for a content part or block that carries one ([`media_kind`]).
+pub(crate) fn audio_or_video(part: &Value) -> Option<&'static str> {
+    media_kind(part).ok().flatten().filter(|k| matches!(*k, "audio" | "video"))
+}
+
+/// The entries of `v` when it is a list.
+pub(crate) fn listed(v: Option<&Value>) -> impl Iterator<Item = &Value> {
+    v.and_then(Value::as_array).into_iter().flatten()
+}
+
+/// The 400 message for the first video or audio part of `content`, a list of parts or blocks outside a tool result,
+/// whose part J is named `{at}.J`.
+pub(crate) fn check_no_audio_or_video(content: Option<&Value>, at: &str, images: bool) -> Result<(), String> {
+    match listed(content).enumerate().find_map(|(j, p)| audio_or_video(p).map(|kind| (j, kind))) {
+        Some((j, kind)) => Err(format!("{at}.{j}: {kind} is not accepted; this server accepts {}", accepted(images))),
+        None => Ok(()),
+    }
+}
+
+/// The parts of a request's tool results that became notes, counted by kind for the server's log.
+#[derive(Default)]
+pub(crate) struct LeftOut(std::collections::BTreeMap<&'static str, usize>);
+
+impl LeftOut {
+    /// Counts `part`, a part or block of a tool result: audio, video, and with image input off an image.
+    pub(crate) fn count(&mut self, part: &Value, images: bool) {
+        let image = || media_kind(part).ok().flatten().filter(|k| *k == "image" && !images);
+        if let Some(kind) = audio_or_video(part).or_else(image) {
+            *self.0.entry(kind).or_default() += 1;
+        }
+    }
+
+    /// One line for each kind: the kind and how many, nothing of the parts themselves.
+    pub(crate) fn log(&self) {
+        for (kind, n) in &self.0 {
+            eprintln!("dgx-server: warning: left out of the prompt, {kind} parts of tool results: {n}");
+        }
+    }
+}
+
+/// The chat route's rule for video and audio: a 400 for a part of any message but a tool result, whose parts become
+/// notes. Returns what the tool results lose.
+fn chat_audio_and_video(messages: &[Value], images: bool) -> Result<LeftOut, ApiError> {
+    let mut left_out = LeftOut::default();
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").and_then(Value::as_str) == Some("tool") {
+            listed(m.get("content")).for_each(|p| left_out.count(p, images));
+        } else {
+            for key in ["content", "reasoning_content", "reasoning"] {
+                check_no_audio_or_video(m.get(key), &format!("messages.{i}.{key}"), images).map_err(|e| ApiError::bad_param(e, "messages"))?;
+            }
+        }
+    }
+    Ok(left_out)
 }
 
 /// What an OpenAI content part holds: `None` for text, else the kind of
 /// media it carries, or an error for a type this server does not know.
 fn media_kind(part: &Value) -> Result<Option<&'static str>, String> {
-    let ty = part.get("type").and_then(Value::as_str);
-    let has = |k: &str| part.get(k).is_some();
+    part_kind(part.get("type").and_then(Value::as_str), |k| part.get(k).is_some())
+}
+
+/// [`media_kind`] from a part's `type` string and the keys it has, for the Qwen4 encoder's own value type.
+pub(crate) fn part_kind(ty: Option<&str>, has: impl Fn(&str) -> bool) -> Result<Option<&'static str>, String> {
     Ok(match ty {
         Some("text") => None,
         Some("image_url" | "image" | "input_image") => Some("image"),
         Some("input_audio" | "audio" | "audio_url") => Some("audio"),
-        Some("video_url" | "video") => Some("video"),
+        Some("video_url" | "video" | "input_video") => Some("video"),
         Some("file" | "input_file") => Some("file"),
         Some(t) => return Err(format!("unsupported content part type '{t}'")),
         // An untyped part with text is text, whatever other keys it carries.
@@ -1004,7 +1312,7 @@ fn media_kind(part: &Value) -> Result<Option<&'static str>, String> {
 /// part list of text only keeps its form, each part reduced to `type` and
 /// `text`, so the template renders it exactly as it renders text parts.
 fn text_only_content(messages: &[Value]) -> Result<Vec<Value>, ApiError> {
-    messages.iter().enumerate().map(|(i, m)| text_only_message(i, m)).collect()
+    messages.iter().enumerate().map(|(i, m)| text_only_message(i, m, false)).collect()
 }
 
 /// The kinds ([`media_kind`]) of the content parts of message `i`.
@@ -1021,8 +1329,8 @@ fn part_text(p: &Value) -> Value {
     p.get("text").cloned().unwrap_or(Value::Null)
 }
 
-/// Message `i` of [`text_only_content`].
-fn text_only_message(i: usize, m: &Value) -> Result<Value, ApiError> {
+/// Message `i` of [`text_only_content`]; `images`: image input is on, which the notes for video and audio say.
+fn text_only_message(i: usize, m: &Value, images: bool) -> Result<Value, ApiError> {
     let Some(Value::Array(parts)) = m.get("content") else {
         return Ok(m.clone());
     };
@@ -1034,7 +1342,7 @@ fn text_only_message(i: usize, m: &Value) -> Result<Value, ApiError> {
             .iter()
             .zip(&kinds)
             .map(|(p, k)| match k {
-                Some(k) => omitted(k),
+                Some(k) => omitted(k, images),
                 None => match part_text(p) {
                     Value::String(s) => s,
                     Value::Null => String::new(),
@@ -1069,29 +1377,37 @@ fn image_part_url(p: &Value) -> Result<&str, String> {
     Err("the image part has no image_url".into())
 }
 
+/// The messages for the template, the accepted images and each one's message and content index.
+type VisionContent = (Vec<Value>, Vec<MediaSpan>, Vec<(usize, usize)>);
+
 /// [`text_only_content`] with vision on. In user and tool messages each image
 /// part is decoded and checked ([`crate::vision::parse_image`]) and becomes
-/// `{"type": "image"}`, which the template renders as its image placeholder;
+/// `{"type": "image", "picture": k}`, which the template renders as its image placeholder (`k`: its place among
+/// the returned images, for [`in_prompt_order`]);
 /// such a message keeps its part list (text parts reduced to `type` and
 /// `text`, other media as text parts holding the omitted note, as video must
 /// be sent as frames). Messages without an image, and images in system or
-/// assistant messages, are as with vision off. Returns the messages and the
-/// accepted images in order, after the per-request media-token cap.
-fn vision_content(messages: &[Value], cfg: &VisionConfig) -> Result<(Vec<Value>, Vec<MediaSpan>), ApiError> {
+/// assistant messages, are handled as with vision off, with notes worded for image input on. Returns the messages, the
+/// accepted images in request order and the message and content index of each. The
+/// first image that takes the request's pixels over the limit ends it; the
+/// images after it are not read.
+pub(crate) fn vision_content(messages: &[Value], cfg: &VisionConfig) -> Result<VisionContent, ApiError> {
     let mut out = Vec::with_capacity(messages.len());
     let mut media: Vec<MediaSpan> = Vec::new();
+    let mut places = Vec::new();
+    let mut decoded = 0u64;
     for (i, m) in messages.iter().enumerate() {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         let parts = match m.get("content") {
             Some(Value::Array(parts)) if matches!(role, "user" | "tool") => parts,
             _ => {
-                out.push(text_only_message(i, m)?);
+                out.push(text_only_message(i, m, true)?);
                 continue;
             }
         };
         let kinds = part_kinds(i, parts)?;
         if !kinds.contains(&Some("image")) {
-            out.push(text_only_message(i, m)?);
+            out.push(text_only_message(i, m, true)?);
             continue;
         }
         let mut content = Vec::with_capacity(parts.len());
@@ -1099,24 +1415,90 @@ fn vision_content(messages: &[Value], cfg: &VisionConfig) -> Result<(Vec<Value>,
             content.push(match k {
                 None => json!({"type": "text", "text": part_text(p)}),
                 Some("image") => {
-                    let span = image_part_url(p).and_then(|u| crate::vision::parse_image(u, cfg)).map_err(|e| {
-                        ApiError::bad_param(format!("messages.{i}.content.{j}: image {} of the request: {e}", media.len() + 1), "messages")
-                    })?;
-                    media.push(span);
-                    json!({"type": "image"})
+                    read_picture(p, i, j, cfg, &mut media, &mut decoded)?;
+                    places.push((i, j));
+                    json!({"type": "image", "picture": media.len() - 1})
                 }
-                Some(k) => json!({"type": "text", "text": omitted(k)}),
+                Some(k) => json!({"type": "text", "text": omitted(k, true)}),
             });
         }
         let mut m = m.clone();
         m["content"] = Value::Array(content);
         out.push(m);
     }
-    let total: usize = media.iter().map(|m| m.tokens).sum();
-    if let Some(e) = crate::vision::check_media_tokens(total, cfg) {
+    Ok((out, media, places))
+}
+
+/// Reads and checks the picture part `messages.{i}.content.{j}` and appends it to `media`; `decoded` adds up the
+/// request's decoded bytes.
+fn read_picture(p: &Value, i: usize, j: usize, cfg: &VisionConfig, media: &mut Vec<MediaSpan>, decoded: &mut u64) -> Result<(), ApiError> {
+    let span = image_part_url(p)
+        .and_then(|u| crate::vision::parse_image(u, cfg))
+        .map_err(|e| ApiError::bad_param(format!("messages.{i}.content.{j}: image {} of the request: {e}", media.len() + 1), "messages"))?;
+    *decoded += span.decoded_bytes();
+    if let Some(e) = crate::vision::check_decoded_bytes(*decoded, cfg) {
         return Err(ApiError::bad_param(e, "messages"));
     }
-    Ok((out, media))
+    media.push(span);
+    Ok(())
+}
+
+/// A picture and the message and content index of its part in the request.
+pub(crate) type PlacedPicture = (MediaSpan, (usize, usize));
+
+/// Qwen4 with image input on: the pictures of the user and tool messages in request order, which is the order the
+/// encoder counts them in, each read and checked as [`vision_content`] does. The messages are not rewritten; the
+/// encoder reads them as they are.
+pub(crate) fn qwen4_pictures(messages: &[Value], cfg: &VisionConfig) -> Result<Vec<PlacedPicture>, ApiError> {
+    let (mut media, mut places, mut decoded) = (Vec::new(), Vec::new(), 0u64);
+    for (i, m) in messages.iter().enumerate() {
+        let Some(Value::Array(parts)) = m.get("content") else { continue };
+        if !matches!(m.get("role").and_then(Value::as_str), Some("user" | "tool")) {
+            continue;
+        }
+        for (j, p) in parts.iter().enumerate() {
+            if p.is_object() && matches!(media_kind(p), Ok(Some("image"))) {
+                read_picture(p, i, j, cfg, &mut media, &mut decoded)?;
+                places.push((i, j));
+            }
+        }
+    }
+    Ok(media.into_iter().zip(places).collect())
+}
+
+/// Each picture in the finished Qwen4 prompt: `<|vision_start|>` just before its `offset`, its `tokens`
+/// `<|image_pad|>` ids from there and `<|vision_end|>` after them. Anything else is a 500 and a log line; such a
+/// prompt is never submitted.
+pub(crate) fn check_placed_pictures(tok: &Tokenizer, prompt: &[u32], media: &[MediaSpan]) -> Result<(), ApiError> {
+    let id = |s: &str| tok.token_to_id(s);
+    let (start, pad, end) = (id("<|vision_start|>"), id("<|image_pad|>"), id("<|vision_end|>"));
+    for (k, m) in media.iter().enumerate() {
+        let at = |i: usize| prompt.get(i).copied();
+        let placed = m.offset > 0
+            && at(m.offset - 1) == start
+            && prompt.get(m.offset..m.offset + m.tokens).is_some_and(|ids| ids.iter().all(|&i| Some(i) == pad))
+            && at(m.offset + m.tokens) == end;
+        if !placed || start.is_none() || pad.is_none() || end.is_none() {
+            eprintln!("dgx-server: error: picture {} of the request ({} tokens) is not at id {} of the prompt of {} ids", k + 1, m.tokens, m.offset, prompt.len());
+            return Err(ApiError { status: StatusCode::INTERNAL_SERVER_ERROR, message: "placing the request's images in the prompt failed".into(), param: None });
+        }
+    }
+    Ok(())
+}
+
+/// What belongs to the request's images (`items`, one for each in request order), in the order their placeholders
+/// render: the order of `msgs`, the template's messages, then part order. Each part of `msgs` of type `image` names
+/// its place in the request ([`vision_content`]).
+pub(crate) fn in_prompt_order<T>(msgs: &Value, items: Vec<T>) -> Vec<T> {
+    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    msgs.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("image"))
+        .filter_map(|p| items.get_mut(p.get("picture")?.as_u64()? as usize)?.take())
+        .collect()
 }
 
 fn stop_strings(body: &Value) -> Result<Vec<String>, ApiError> {
@@ -1213,11 +1595,17 @@ fn sampling(st: &AppState, body: &Value, prompt_len: usize, clamp_max_tokens: bo
             None => return Err(ApiError::bad_param(format!("min_tokens must be a non-negative integer, got {v}"), "min_tokens")),
         },
     };
+    let top_p = match f("top_p").unwrap_or(st.cfg.default_top_p as f64) {
+        // 0 keeps the best token alone, as many clients mean it. The least value that the sampler gets stands for it: it is
+        // far below the share of any token that is the best of the vocabulary.
+        p if (0.0..=1.0).contains(&p) => p.max(1e-6) as f32,
+        p => return Err(ApiError::bad_param(format!("top_p must be a number from 0 to 1, got {p}"), "top_p")),
+    };
     let top_k = int_param(body, "top_k", -1, i32::MAX as i128, "from -1 (off) to 2147483647")?;
     let seed = int_param(body, "seed", 0, u64::MAX as i128, "from 0 to 18446744073709551615")?;
     Ok(SamplingParams {
         temperature: f("temperature").unwrap_or(st.cfg.default_temperature as f64) as f32,
-        top_p: f("top_p").unwrap_or(st.cfg.default_top_p as f64) as f32,
+        top_p,
         top_k: top_k.map_or(st.cfg.default_top_k, |k| k as i32),
         seed: seed.map(|s| s as u64),
         max_tokens: max_tokens as u32,
@@ -1397,9 +1785,9 @@ impl Outcome {
         matches!(self.stop_reason, Some(Value::String(_))) && sp.in_call()
     }
 
-    /// The token limit or a stop string ended the output inside its last tool call. (`sp` has finished.)
-    pub(crate) fn cut_a_call(&self, sp: &StreamParser) -> bool {
-        self.stop_string_cut_a_call(sp) || (self.finish == FinishReason::Length && sp.in_call())
+    /// The reply asks the client to run a call: one of `calls` is whole, and no stop string ended the output inside a call.
+    pub(crate) fn asks_for_calls(&self, sp: &StreamParser, calls: &[crate::parser::ParsedCall]) -> bool {
+        calls.iter().any(|c| !c.cut) && !self.stop_string_cut_a_call(sp)
     }
 
     /// The error response of a non-streaming request whose generation failed.
@@ -1551,7 +1939,12 @@ async fn drive_inner(
     let mut unreleased: VecDeque<Option<(u32, TokenLogprobs)>> = VecDeque::new();
     // NaN or +inf logprobs of this request (bugs; see [`report_nonfinite_logprobs`]).
     let (request_id, mut bad_lp) = (handle.id, 0usize);
-    while let Some(ev) = handle.next().await {
+    loop {
+        let Some(ev) = handle.next().await else {
+            // The engine dropped the request without a last event: its worker is gone. The output is not complete.
+            out.error = Some("the engine stopped before the request was complete".into());
+            break;
+        };
         match ev {
             EngineEvent::Token { id, logprobs } => {
                 out.completion_tokens += 1;
@@ -1575,7 +1968,8 @@ async fn drive_inner(
                 } else if out.completion_tokens < min_tokens as usize {
                     filter.pass(piece)
                 } else {
-                    filter.push(piece)
+                    let marker = st.qwen3.is_marker(id, stops.no_tools);
+                    filter.push(piece, marker)
                 };
                 thinking &= !st.qwen3.is_think_close(id);
                 let mut alive = true;
@@ -1629,7 +2023,7 @@ async fn drive_inner(
         let mut pieces = match tail.text.is_empty() {
             true => Vec::new(),
             false if thinking => vec![tail],
-            false => filter.push(tail),
+            false => filter.push(tail, false),
         };
         if let Some(s) = &filter.matched {
             out.finish = FinishReason::Stop;
@@ -1707,7 +2101,7 @@ fn chat_logprobs(st: &AppState, lps: &[(u32, TokenLogprobs)], k: u32, as_ids: bo
 
 fn tool_call_json(c: &crate::parser::ParsedCall, index: Option<usize>) -> Value {
     let mut v = json!({"id": format!("chatcmpl-tool-{}", random_hex()), "type": "function",
-                       "function": {"name": c.name, "arguments": c.arguments}});
+                       "function": {"name": c.name, "arguments": c.sent_arguments()}});
     if let Some(i) = index {
         v["index"] = json!(i);
     }
@@ -1730,14 +2124,30 @@ pub(crate) struct ChatRun {
 /// Renders a chat request (OpenAI form), builds its sampling parameters,
 /// stop strings, grammar and parser options, and submits it. Both the OpenAI
 /// and the Anthropic chat endpoints start generation here.
-pub(crate) fn start_chat(st: &AppState, body: &Value, raw: Option<&[u8]>, clamp_max_tokens: bool) -> Result<ChatRun, ApiError> {
+pub(crate) fn start_chat(
+    st: &AppState,
+    body: &Value,
+    raw: Option<&[u8]>,
+    clamp_max_tokens: bool,
+    turn: &mut Option<PrepTurn>,
+    left: ClientLeft,
+) -> Result<ChatRun, ApiError> {
     let prep = prepare_chat(st, body, raw)?;
-    submit_chat(st, body, prep, clamp_max_tokens)
+    submit_chat(st, body, prep, clamp_max_tokens, turn, left)
 }
 
 /// [`start_chat`] for a request already rendered by [`render_chat`] (whose
-/// caller has checked the context length).
-pub(crate) fn submit_chat(st: &AppState, body: &Value, prep: ChatPrep, clamp_max_tokens: bool) -> Result<ChatRun, ApiError> {
+/// caller has checked the context length). It is called from a blocking thread: a request with pictures waits there for
+/// their room and their decode, and stops when `left` says that the client has left. It gives back the render's `turn`
+/// before that wait.
+pub(crate) fn submit_chat(
+    st: &AppState,
+    body: &Value,
+    mut prep: ChatPrep,
+    clamp_max_tokens: bool,
+    turn: &mut Option<PrepTurn>,
+    left: ClientLeft,
+) -> Result<ChatRun, ApiError> {
     let mut params = sampling(st, body, prep.prompt.len(), clamp_max_tokens)?;
     // parallel_tool_calls false under tool_choice auto: the first call's
     // `</tool_call>` ends the generation (required compiles a one-call grammar
@@ -1766,17 +2176,45 @@ pub(crate) fn submit_chat(st: &AppState, body: &Value, prep: ChatPrep, clamp_max
         no_tools: prep.tools.is_empty(),
     };
     let want_lp = params.logprobs;
-    // The checks above passed; the engine cannot take images yet.
-    if !prep.media.is_empty() {
-        return Err(ApiError { status: StatusCode::NOT_IMPLEMENTED, message: crate::vision::not_built_message(&prep.media), param: None });
-    }
+    // The checks above passed. The pictures come last: reading them is the costly part.
+    let pictures = match (prep.media.is_empty(), st.engine.pictures()) {
+        (true, _) => Vec::new(),
+        (false, Some(index)) => {
+            // The wait for the pictures can take a minute, and other large prompts must not wait for it.
+            if let Some(turn) = turn {
+                turn.rendered();
+            }
+            crate::intake::pictures(st, &prep.media, &prep.media_places, &index, left)?
+        }
+        (false, None) => {
+            return Err(ApiError { status: StatusCode::NOT_IMPLEMENTED, message: crate::vision::no_tower_message(&prep.media), param: None });
+        }
+    };
+    // The encoded pictures are not read again, and the answer may take long.
+    prep.media = Vec::new();
     st.prompt_tokens_total.fetch_add(prep.prompt.len() as u64, Ordering::Relaxed);
     let handle = st
         .engine
         .clone()
-        .submit(GenerateRequest { prompt: prep.prompt.clone(), params, grammar })
+        .submit(GenerateRequest { prompt: prep.prompt.clone(), params, grammar, pictures })
         .map_err(ApiError::submit)?;
     Ok(ChatRun { prep, handle, stops, opt, want_lp, min_tokens })
+}
+
+/// Refuses a request that is not sent as JSON with 415, by the rule and in the words of axum's `Json`: `application/json` or
+/// `application/*+json`, parameters allowed. For the routes that read the body's bytes themselves; the others use [`JsonRaw`]
+/// or `Json`.
+pub(crate) fn require_json(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let given = headers.get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let kind = given.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json")) {
+        return Ok(());
+    }
+    Err(ApiError {
+        status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        message: "Expected request with `Content-Type: application/json`".into(),
+        param: None,
+    })
 }
 
 /// `Json<Value>` that also keeps the body's bytes. The bytes are read first, then the same `Json` extractor runs on
@@ -1813,8 +2251,15 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     // Rendering and tokenizing a long prompt takes seconds of CPU: on a blocking thread, not a runtime worker.
     let (run, body) = {
+        let turn = st.prep_turn(raw.len()).await?;
         let st = st.clone();
-        tokio::task::spawn_blocking(move || (start_chat(&st, &body, Some(&raw), false), body)).await.map_err(prep_join_error)?
+        // Dropped with this future, which is how the blocking thread learns that the client left.
+        let (_here, left) = watch_client();
+        let run = move || {
+            let mut turn = turn;
+            (start_chat(&st, &body, Some(&raw), false, &mut turn, left), body)
+        };
+        tokio::task::spawn_blocking(run).await.map_err(prep_join_error)?
     };
     let ChatRun { prep, handle, stops, opt, want_lp, min_tokens } = run?;
     let as_ids = body.get("return_tokens_as_token_ids").and_then(Value::as_bool).unwrap_or(false);
@@ -1848,8 +2293,9 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
         }
         sp.finish(&st.qwen3, "");
         let parsed = sp.result();
+        let run = out.asks_for_calls(&sp, parsed.tool_calls.as_deref().unwrap_or_default());
         let msg = chat_message(&prep, parsed);
-        let has_calls = msg["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) && !out.stop_string_cut_a_call(&sp);
+        let has_calls = msg["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) && run;
         let mut choice = json!({
             "index": 0, "message": msg,
             "logprobs": want_lp.map(|k| chat_logprobs(&st, &kept_lp, k, as_ids)),
@@ -1972,8 +2418,9 @@ async fn chat(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> A
             return;
         }
         let d = sp.finish(&st2.qwen3, "");
+        let run = out.asks_for_calls(&sp, &d.tool_calls);
         send_delta(d, &mut calls_sent, &mut pending_lp);
-        let finish = resolve_finish(out.finish, calls_sent > 0 && !out.stop_string_cut_a_call(&sp), &prep.tool_choice);
+        let finish = resolve_finish(out.finish, calls_sent > 0 && run, &prep.tool_choice);
         let mut last = chunk(json!({}), Some(json!(finish)), Some(("stop_reason", out.stop_reason.clone().unwrap_or(Value::Null))));
         if let Some(k) = want_lp {
             let mut c = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -2078,7 +2525,7 @@ async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw)
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let prompt_len = prompt.len();
     st.prompt_tokens_total.fetch_add(prompt_len as u64, Ordering::Relaxed);
-    let handle = st.engine.clone().submit(GenerateRequest { prompt, params, grammar }).map_err(ApiError::submit)?;
+    let handle = st.engine.clone().submit(GenerateRequest { prompt, params, grammar, pictures: Vec::new() }).map_err(ApiError::submit)?;
     let id = format!("cmpl-{}", random_hex());
     let created = now();
     let model = st.cfg.model_name.clone();
@@ -2167,12 +2614,14 @@ async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw)
 // seconds of CPU.
 async fn tokenize(State(st): State<Arc<AppState>>, JsonRaw(body, raw): JsonRaw) -> ApiResult {
     let st_b = st.clone();
+    let turn = st.prep_turn(raw.len()).await?;
     let tokens = tokio::task::spawn_blocking(move || -> Result<Vec<u32>, ApiError> {
+        let _turn = turn;
         if body.get("messages").is_some() {
             Ok(prepare_chat(&st_b, &body, Some(&raw))?.prompt)
         } else if let Some(Value::String(p)) = body.get("prompt") {
             st_b.prep_pause();
-            Ok(st_b.tok.encode(p))
+            Ok(st_b.tok.encode_up_to(p, usize::MAX))
         } else {
             Err(ApiError::bad("tokenize needs messages or prompt"))
         }

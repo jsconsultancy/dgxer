@@ -155,7 +155,7 @@ impl SpecRound {
         check_depth(eng, max_depth);
         eng.reset()?;
         eng.spec = false;
-        use_engine_pool(eng, &mut head);
+        use_engine_pool(eng, &mut head)?;
 
         // Prefill: the engine commits the prompt; the MTP pairs X of position p
         // with the token at p + 1 for p = 0 .. n - 2, at position p (inputs shifted by one).
@@ -190,7 +190,7 @@ impl SpecRound {
     /// ([`Engine::prefill_mtp_kv`]), then captures the round graph. The pass
     /// must cover the whole prefix (start at position 0).
     pub fn adopt(eng: &mut Engine, mut head: DraftHead, prompt: &[u32], params: SampleSeq, max_depth: u32, stop: f32) -> Result<Self> {
-        use_engine_pool(eng, &mut head);
+        use_engine_pool(eng, &mut head)?;
         let n = prompt.len();
         assert!(n >= 2);
         check_depth(eng, max_depth);
@@ -208,7 +208,7 @@ impl SpecRound {
     /// 8-row steps over the pass's X rows (the reference for checking the layer-major pass)
     /// instead of the layer-major pass.
     pub fn adopt_chunked(eng: &mut Engine, mut head: DraftHead, prompt: &[u32], params: SampleSeq, max_depth: u32, stop: f32) -> Result<Self> {
-        use_engine_pool(eng, &mut head);
+        use_engine_pool(eng, &mut head)?;
         let n = prompt.len();
         let (xp, rows) = eng.prefill_x().ok_or_else(|| Error::Other("adopt_chunked: no finished prefill pass".into()))?;
         assert!(rows == n - 1 && eng.pos == n - 1);
@@ -547,10 +547,14 @@ pub unsafe fn mtp_step_from_row(eng: &Engine, head: &DraftHead, row: usize, toke
 /// Points the head's MTP KV at the engine's MTP page pool (the current lane's
 /// table row and ring) when the engine has one, so the prompt pass
 /// ([`Engine::prefill_mtp_kv`]) and the head share it.
-fn use_engine_pool(eng: &Engine, head: &mut DraftHead) {
+fn use_engine_pool(eng: &Engine, head: &mut DraftHead) -> Result<()> {
     if let Some((kv, ck, ring, table, tw)) = eng.mtp_kv_ptrs() {
         head.use_kv_pool(kv, ck, ring, table, tw as usize);
     }
+    if let Some(e) = eng.rope_entries() {
+        head.use_rope_entries(&eng.module, e + (eng.lane * 16) as u64).map_err(|e| Error::Other(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Device address of the engine's X rows after a step ([r][XW] BF16), for the
@@ -852,6 +856,9 @@ impl MultiRound {
         let (kv, ck, ring, table, tw) = eng.mtp_kv_ptrs().ok_or_else(|| Error::Other("MultiRound needs the engine's MTP pool".into()))?;
         // Lane 0's table row and ring are the bases: sequence s = lane s.
         head.use_kv_pool(kv, ck, ring, table, tw as usize);
+        if let Some(e) = eng.rope_entries() {
+            head.use_rope_entries(&eng.module, e).map_err(|e| Error::Other(e.to_string()))?;
+        }
         eng.ple.defer = true;
         let ctx = eng.ctx.clone();
         let module = eng.module.clone();

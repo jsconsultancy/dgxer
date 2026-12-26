@@ -113,6 +113,22 @@ pub struct VisionConfig {
     pub patch_size: usize,
     pub spatial_merge_size: usize,
     pub temporal_patch_size: usize,
+    /// Blocks whose outputs have their own merger. Empty in every supported checkpoint.
+    #[serde(default)]
+    pub deepstack_visual_indexes: Vec<usize>,
+}
+
+impl VisionConfig {
+    /// The `vision_config` of the config file `path`; the rest of the file is not read.
+    pub fn from_config_file(path: &Path) -> Result<Self, ConfigError> {
+        #[derive(Deserialize)]
+        struct Top {
+            vision_config: VisionConfig,
+        }
+        let p = path.display().to_string();
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Io(p.clone(), e))?;
+        serde_json::from_str::<Top>(&text).map(|t| t.vision_config).map_err(|e| ConfigError::Json(p, e))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

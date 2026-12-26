@@ -10,8 +10,9 @@
 //
 // Maths: the fused prepare (q/k norm, RoPE, KV append, indexer query and
 // compressed keys), the indexer (scores, top-k, block expansion) and
-// the sparse attention, as listed above. Text positions only: the mRoPE
-// sections collapse to 1-D RoPE when all three position axes are equal.
+// the sparse attention, as listed above. The qsa_prep_* entry points take text
+// positions only: the mRoPE sections collapse to 1-D RoPE when all three position
+// axes are equal. The qsa_prep_mm_* ones also serve prompts with pictures (MediaRope).
 //
 // Layouts (all per layer):
 //   proj      [rows][stride] bf16: q|gate interleaved per head (24 x (256 q, 256 gate)),
@@ -22,7 +23,7 @@
 //   kv        [pages][2 kv heads][64 tokens][K 256 | V 256], FP8 E4M3 or BF16
 //   ck        [pages][16][128] indexer compressed keys; compressed block b
 //             (tokens 4b..4b+3) lives in logical page b / 16, row b % 16
-//   ring      [slots][16][128] bf16 raw indexer keys, slot p % 16 holds position p
+//   ring      [slots][RING][128] bf16 raw indexer keys, slot p % RING holds position p
 //   cos_sin   [positions][64] bf16: cos of 32 frequencies, then sin (precomputed table)
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -85,9 +86,14 @@ constexpr int IQ_OFF = V_OFF + NKV * HD;      // 13312
 constexpr int IH = 4, ID = 128;
 constexpr int IK_OFF = IQ_OFF + IH * ID;      // 13824
 constexpr int CR = 4;                         // tokens per compressed block
+constexpr int MAX_ROUND_ROWS = 32;            // most rows of one sequence in a round (samp::MAX_OUT)
 constexpr int PAGE = 64;
 constexpr int CK_PER_PAGE = PAGE / CR;        // 16
-constexpr int RING = 16;
+// A round writes the raw keys of all its rows before it is known how many of them stay. The next round then completes a
+// group from up to CR - 1 kept rows in the ring, so a round's rows and those rows must not share a slot. The Rust side has
+// the same number (dgx_kernels::QSA_RING_ROWS).
+constexpr int RING = 64;
+static_assert(RING >= MAX_ROUND_ROWS + CR - 1, "a rejected row does not overwrite a key that the next round needs");
 constexpr int TOPK = 512;                     // blocks
 constexpr int ROT_HALF = 32;                  // RoPE pairs (d, d + 32) for d < 32
 constexpr float EPS = 1e-6f;
@@ -199,9 +205,28 @@ __device__ __forceinline__ void norm_rope_128(float (&x)[4], const __nv_bfloat16
     }
 }
 
-template <typename KV, typename IX>
+// The rotary row (64 bf16) of KV slot `pos` of sequence s. Text: the slot is the position.
+struct TextRope {
+    const __nv_bfloat16* table;
+    __device__ __forceinline__ const __nv_bfloat16* operator()(int, int pos) const { return table + (size_t)pos * 64; }
+};
+
+// A prompt with pictures: lanes[s] = {rows low word, rows high word, end, delta}. Slots below `end` have a ready row each,
+// which the host took from the table rows of the slot's three positions (crates/engine/src/media.rs). Every later slot is
+// text at position slot - delta. An entry of zeros is a lane without a picture: TextRope's rows.
+struct MediaRope {
+    const __nv_bfloat16* table;
+    const int4* lanes;
+    __device__ __forceinline__ const __nv_bfloat16* operator()(int s, int pos) const {
+        const int4 v = ld_desc(lanes + s);
+        if (pos >= v.z) return table + (size_t)(pos - v.w) * 64;
+        return reinterpret_cast<const __nv_bfloat16*>((unsigned long long)(unsigned)v.y << 32 | (unsigned)v.x) + (size_t)pos * 64;
+    }
+};
+
+template <typename KV, typename IX, typename Rope>
 __device__ void prep(const __nv_bfloat16* proj, int stride, const int4* seqs, int n_seq,
-                     const int* table, int table_width, const __nv_bfloat16* cos_sin,
+                     const int* table, int table_width, Rope rope,
                      const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
                      const __nv_bfloat16* iq_norm, const __nv_bfloat16* ik_norm,
                      float k_scale, float v_scale, __nv_bfloat16* q_out, IX* iq_out,
@@ -233,7 +258,7 @@ __device__ void prep(const __nv_bfloat16* proj, int stride, const int4* seqs, in
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[i] = bf16r(acc[i] / CR);
-            norm_rope_128(acc, ik_norm, cos_sin + (size_t)(e - (CR - 1)) * 64, lane);
+            norm_rope_128(acc, ik_norm, rope(s, e - (CR - 1)), lane);
             const int b = e / CR;
             const int page = table[(size_t)s * table_width + b / CK_PER_PAGE];
             IX* dst = ck + ((size_t)page * CK_PER_PAGE + b % CK_PER_PAGE) * ID + lane * 4;
@@ -258,7 +283,7 @@ __device__ void prep(const __nv_bfloat16* proj, int stride, const int4* seqs, in
     if (s < 0) return;
     const int pos = sd.z + row - sd.x;
     const __nv_bfloat16* pr = proj + (size_t)row * stride;
-    const __nv_bfloat16* cs = cos_sin + (size_t)pos * 64;
+    const __nv_bfloat16* cs = rope(s, pos);
     // Jobs: 24 q heads, 2 kv heads, 4 indexer q heads.
     for (int job = warp; job < NQ + NKV + IH; job += nwarps) {
         if (job < NQ + NKV) {
@@ -1428,13 +1453,28 @@ qsa_select_topk(const float* scores, int score_stride, const int4* seqs, int n_s
          const __nv_bfloat16* cos_sin, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,                   \
          const __nv_bfloat16* iq_norm, const __nv_bfloat16* ik_norm, float k_scale, float v_scale,                  \
          __nv_bfloat16* q_out, IX* iq_out, KV* kv, IX* ck, __nv_bfloat16* ring) {                                    \
-        qsa::prep<KV, IX>(proj, stride, seqs, n_seq, table, table_width, cos_sin, q_norm, k_norm, iq_norm, ik_norm, \
-                          k_scale, v_scale, q_out, iq_out, kv, ck, ring);                                           \
+        qsa::prep<KV, IX>(proj, stride, seqs, n_seq, table, table_width, qsa::TextRope{cos_sin}, q_norm, k_norm,    \
+                          iq_norm, ik_norm, k_scale, v_scale, q_out, iq_out, kv, ck, ring);                         \
     }
 QSA_PREP(qsa_prep_kv8_ix8, __nv_fp8_e4m3, __nv_fp8_e4m3)
 QSA_PREP(qsa_prep_kv8_ix16, __nv_fp8_e4m3, __nv_bfloat16)
 QSA_PREP(qsa_prep_kv16_ix8, __nv_bfloat16, __nv_fp8_e4m3)
 QSA_PREP(qsa_prep_kv16_ix16, __nv_bfloat16, __nv_bfloat16)
+
+// The same with the lanes' entries for prompts with pictures (qsa::MediaRope), one per sequence.
+#define QSA_PREP_MM(NAME, KV, IX)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256)                                                               \
+    NAME(const __nv_bfloat16* proj, int stride, const int4* seqs, int n_seq, const int* table, int table_width,     \
+         const __nv_bfloat16* cos_sin, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,                   \
+         const __nv_bfloat16* iq_norm, const __nv_bfloat16* ik_norm, float k_scale, float v_scale,                  \
+         __nv_bfloat16* q_out, IX* iq_out, KV* kv, IX* ck, __nv_bfloat16* ring, const int4* lanes) {                 \
+        qsa::prep<KV, IX>(proj, stride, seqs, n_seq, table, table_width, qsa::MediaRope{cos_sin, lanes}, q_norm,     \
+                          k_norm, iq_norm, ik_norm, k_scale, v_scale, q_out, iq_out, kv, ck, ring);                 \
+    }
+QSA_PREP_MM(qsa_prep_mm_kv8_ix8, __nv_fp8_e4m3, __nv_fp8_e4m3)
+QSA_PREP_MM(qsa_prep_mm_kv8_ix16, __nv_fp8_e4m3, __nv_bfloat16)
+QSA_PREP_MM(qsa_prep_mm_kv16_ix8, __nv_bfloat16, __nv_fp8_e4m3)
+QSA_PREP_MM(qsa_prep_mm_kv16_ix16, __nv_bfloat16, __nv_bfloat16)
 
 #define QSA_SCORE(NAME, IX)                                                                                     \
     extern "C" __global__ void __launch_bounds__(256)                                                           \

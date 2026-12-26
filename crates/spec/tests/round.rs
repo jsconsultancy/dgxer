@@ -261,7 +261,7 @@ fn lanes_start_stop_and_gate() {
     // Per lane: (last token, its position) of the run now in the lane, and its tokens.
     let mut runs: Vec<Vec<(i32, u32, Vec<i32>)>> = vec![Vec::new(); n];
     let mut t = 0u32;
-    let mut round = |b: &RoundBufs, runs: &mut Vec<Vec<(i32, u32, Vec<i32>)>>, t: &mut u32| -> dgx_spec::round::NextRound {
+    let round = |b: &RoundBufs, runs: &mut Vec<Vec<(i32, u32, Vec<i32>)>>, t: &mut u32| -> dgx_spec::round::NextRound {
         exec.launch(s0).unwrap();
         s0.synchronize().unwrap();
         *t += 1;

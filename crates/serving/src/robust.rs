@@ -20,6 +20,10 @@ pub const EXIT_WORKER_RESET_FAILED: i32 = 70;
 /// sits next to the reset failure's 70, so the log reader can tell the paths apart.
 pub const EXIT_PLE_FAILED: i32 = 71;
 
+/// The process exit code when the worker stopped on any other error or on a panic: nothing serves requests then, so the
+/// process must not stay up. A supervisor starts the server again. 72 is next to the two codes above.
+pub const EXIT_WORKER_STOPPED: i32 = 72;
+
 /// Rounds that must finish clean after a reset before /health stops reporting `degraded`
 /// (the `health_clean_rounds` setting's default).
 pub const DEFAULT_CLEAN_ROUNDS: u32 = 100;

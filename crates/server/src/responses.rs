@@ -14,15 +14,16 @@
 //!     before any turn joins the system message; a later one becomes a user
 //!     message in place, because the chat template takes a system message
 //!     only first. `assistant` content becomes assistant text. Text parts are
-//!     `input_text`, `output_text` (and `text`); an `input_image`,
-//!     `input_file` or `input_audio` part is replaced by the note
-//!     [`crate::api::omitted`] writes, as on the chat and Anthropic routes,
-//!     because the model is served text-only. Parts are joined by a blank
+//!     `input_text`, `output_text` (and `text`); an `input_image` or
+//!     `input_file` part is replaced by the note [`crate::api::omitted`]
+//!     writes, as on the chat and Anthropic routes, because the model is served
+//!     text-only. A video or audio part is not read: in a function call output
+//!     it becomes a note, in a message it is a 400. Parts are joined by a blank
 //!     line. With image input on (`--vision`, [`crate::vision`]), an
 //!     `input_image` in a user message or a function call output whose
 //!     `image_url` is a `data:` URI is kept as an image instead (a remote URL
-//!     or a `file_id` is a 400), and the request is answered 501 until the
-//!     vision tower is built.
+//!     or a `file_id` is a 400). Without an engine that takes pictures such a
+//!     request is answered 501, else the pictures are read.
 //!   - `function_call` items (`call_id`, `name`, `arguments`) become tool
 //!     calls of the assistant turn; `function_call_output` items become
 //!     `tool` messages.
@@ -94,7 +95,6 @@
 //! with `incomplete_details.reason` `max_output_tokens` when the length limit
 //! ended generation. Any `model` is served by the loaded model and echoed.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -102,13 +102,11 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::api::{ApiError, AppState, ChatPrep, ChatRun, Outcome, REASONING_EFFORTS, ToolChoice, drive, now, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
+use crate::api::{ApiError, AppState, ChatPrep, ChatRun, LeftOut, Outcome, REASONING_EFFORTS, ToolChoice, audio_or_video, check_no_audio_or_video, drive, listed, now, omitted, random_hex, render_chat, submit_chat, template_effort, until_closed};
 use crate::engine::FinishReason;
 use crate::parser::{Delta, ParsedCall, StreamParser};
 use crate::vision::{self, ContentPiece};
@@ -187,25 +185,31 @@ fn wants_encrypted_reasoning(req: &Map<String, Value>) -> bool {
 // ── request translation ──────────────────────────────────────────────────────
 
 /// The text of a content value (a string or a list of parts); `at` names it
-/// in errors. Media parts become [`omitted`] notes; `assistant` content also
-/// takes `refusal` parts and no media.
-fn parts_text(content: &Value, at: &str, assistant: bool) -> Result<String> {
-    match parts_content(content, at, assistant, false)? {
+/// in errors. Pictures and files become [`omitted`] notes; `assistant` content
+/// also takes `refusal` parts and no media. `images`: the server's image input is on, which the notes say.
+fn parts_text(content: &Value, at: &str, assistant: bool, images: bool) -> Result<String> {
+    match parts_content(content, at, assistant, images, false)? {
         Value::String(s) => Ok(s),
         v => Ok(v.to_string()), // unreachable: without vision the content is text
     }
 }
 
-/// [`parts_text`] as a chat content value. With `images` (the server's image
-/// input), an `input_image` part is kept as a chat image part, and a content
+/// [`parts_text`] as a chat content value. `images`: the server's image input is
+/// on. With `keep` too, an `input_image` part is kept as a chat image part, and a content
 /// list holding one becomes a chat part list ([`vision::join_pieces`]); its
 /// `image_url` must be a `data:` URI, and a `file_id` is a 400 (no stored files).
-fn parts_content(content: &Value, at: &str, assistant: bool, images: bool) -> Result<Value> {
+fn parts_content(content: &Value, at: &str, assistant: bool, images: bool, keep: bool) -> Result<Value> {
     match content {
         Value::String(s) => Ok(Value::String(s.clone())),
         Value::Array(parts) => {
             let mut out = Vec::with_capacity(parts.len());
             for (j, p) in parts.iter().enumerate() {
+                // Only a function call output still holds video or audio here: [`chat_messages`] has refused it in
+                // a message.
+                if let Some(kind) = audio_or_video(p) {
+                    out.push(ContentPiece::Text(omitted(kind, images)));
+                    continue;
+                }
                 let ty = p.get("type").and_then(Value::as_str).unwrap_or("");
                 match (ty, assistant) {
                     ("input_text" | "output_text" | "text", _) => {
@@ -213,10 +217,9 @@ fn parts_content(content: &Value, at: &str, assistant: bool, images: bool) -> Re
                         out.push(ContentPiece::Text(t.to_string()));
                     }
                     ("refusal", true) => out.push(ContentPiece::Text(p.get("refusal").and_then(Value::as_str).unwrap_or_default().to_string())),
-                    ("input_image", false) if images => out.push(ContentPiece::Image(input_image(p, &format!("{at}.{j}"))?)),
-                    ("input_image", false) => out.push(ContentPiece::Text(omitted("image"))),
-                    ("input_file", false) => out.push(ContentPiece::Text(omitted("file"))),
-                    ("input_audio", false) => out.push(ContentPiece::Text(omitted("audio"))),
+                    ("input_image", false) if images && keep => out.push(ContentPiece::Image(input_image(p, &format!("{at}.{j}"))?)),
+                    ("input_image", false) => out.push(ContentPiece::Text(omitted("image", images))),
+                    ("input_file", false) => out.push(ContentPiece::Text(omitted("file", images))),
                     (t, _) => return Err(bad(format!("{at}.{j}: unsupported content part type '{t}'"), "input")),
                 }
             }
@@ -310,6 +313,15 @@ impl AssistantTurn {
     }
 }
 
+/// What the request's function call outputs lose ([`LeftOut`]).
+fn left_out_of_tool_results(req: &Map<String, Value>, images: bool) -> LeftOut {
+    let mut left_out = LeftOut::default();
+    for item in listed(req.get("input")).filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output")) {
+        listed(item.get("output")).for_each(|p| left_out.count(p, images));
+    }
+    left_out
+}
+
 /// `instructions` and `input` as OpenAI chat messages. With `vision` (the
 /// server's image input), `input_image` parts of user messages and function
 /// call outputs become chat image parts instead of notes.
@@ -348,17 +360,18 @@ fn chat_messages(req: &Map<String, Value>, images: bool) -> Result<Vec<Value>> {
                 let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
                 let content = obj.get("content").unwrap_or(&Value::Null);
                 let content_at = format!("{at}.content");
+                check_no_audio_or_video(Some(content), &content_at, images).map_err(|e| bad(e, "input"))?;
                 match role {
                     "user" => {
                         turn.flush(&mut out);
-                        out.push(json!({"role": "user", "content": parts_content(content, &content_at, false, images)?}));
+                        out.push(json!({"role": "user", "content": parts_content(content, &content_at, false, images, true)?}));
                     }
                     "system" | "developer" => {
                         turn.flush(&mut out);
-                        let text = parts_text(content, &content_at, false)?;
+                        let text = parts_text(content, &content_at, false, images)?;
                         push_system(&mut out, text);
                     }
-                    "assistant" => turn.text.push(parts_text(content, &content_at, true)?),
+                    "assistant" => turn.text.push(parts_text(content, &content_at, true, images)?),
                     r => return Err(bad(format!("{at}.role: must be 'user', 'assistant', 'system' or 'developer', got '{r}'"), "input")),
                 }
             }
@@ -377,7 +390,7 @@ fn chat_messages(req: &Map<String, Value>, images: bool) -> Result<Vec<Value>> {
                 turn.flush(&mut out);
                 let call_id = obj.get("call_id").and_then(Value::as_str).ok_or_else(|| bad(format!("{at}.call_id: Field required"), "input"))?;
                 let text = match obj.get("output") {
-                    Some(v @ (Value::String(_) | Value::Array(_))) => parts_content(v, &format!("{at}.output"), false, images)?,
+                    Some(v @ (Value::String(_) | Value::Array(_))) => parts_content(v, &format!("{at}.output"), false, images, true)?,
                     _ => return Err(bad(format!("{at}.output: must be a string or a list of content parts"), "input")),
                 };
                 out.push(json!({"role": "tool", "tool_call_id": call_id, "content": text}));
@@ -465,7 +478,7 @@ fn chat_tool_choice(tc: &Value, tools: &[Value], dropped: &[(String, String)]) -
 
 /// The Responses request as an OpenAI chat request body for
 /// [`crate::api::render_chat`] / [`crate::api::submit_chat`].
-fn chat_body(req: &Map<String, Value>, images: bool) -> Result<Value> {
+pub(crate) fn chat_body(req: &Map<String, Value>, images: bool) -> Result<Value> {
     let mut body = Map::new();
     body.insert("messages".into(), Value::Array(chat_messages(req, images)?));
     let (tools, dropped) = chat_tools(req)?;
@@ -525,6 +538,7 @@ fn chat_body(req: &Map<String, Value>, images: bool) -> Result<Value> {
             body.insert(k.into(), v.clone());
         }
     }
+    left_out_of_tool_results(req, images).log();
     Ok(Value::Object(body))
 }
 
@@ -571,8 +585,9 @@ fn message_item(id: &str, text: &str, status: &str) -> Value {
            "content": [{"type": "output_text", "text": text, "annotations": []}]})
 }
 
-fn call_item(id: &str, call_id: &str, c: &ParsedCall, status: &str) -> Value {
-    json!({"type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": c.arguments, "status": status})
+fn call_item(id: &str, call_id: &str, c: &ParsedCall) -> Value {
+    let status = if c.cut { "incomplete" } else { "completed" };
+    json!({"type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": c.sent_arguments(), "status": status})
 }
 
 /// The response status, `incomplete_details`, and the status of the last
@@ -649,7 +664,10 @@ fn response_obj(base: &Map<String, Value>, status: &str, output: Vec<Value>, usa
 
 // ── /v1/responses ────────────────────────────────────────────────────────────
 
-pub async fn create(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn create(State(st): State<Arc<AppState>>, headers: axum::http::HeaderMap, body: Bytes) -> Response {
+    if let Err(e) = crate::api::require_json(&headers) {
+        return e.into_response();
+    }
     match create_inner(st, body).await {
         Ok(r) => r,
         Err(e) => e.into_response(),
@@ -666,18 +684,21 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
     // Rendering and tokenizing a long prompt takes seconds of CPU: on a blocking thread, not a runtime worker
     // (blocking thread). Its errors keep their HTTP status: no byte is sent before this returns.
     let st_b = st.clone();
+    let turn = st.prep_turn(body.len()).await?;
+    let (_here, left) = crate::intake::watch_client();
     let (run, req) = tokio::task::spawn_blocking(move || -> (Result<ChatRun>, Map<String, Value>) {
+        let mut turn = turn;
         let st = st_b;
         let r = (|| {
             let cbody = chat_body(&req, st.cfg.vision.enabled)?;
-            let prep = render_chat(&st, &cbody)?;
+            let prep = render_chat(&st, &cbody, st.cfg.max_model_len)?;
             if prep.prompt.len() >= st.cfg.max_model_len {
                 return Err(bad(
                     format!("This model's maximum context length is {} tokens. However, your request has {} input tokens.", st.cfg.max_model_len, prep.prompt.len()),
                     "input",
                 ));
             }
-            submit_chat(&st, &cbody, prep, true)
+            submit_chat(&st, &cbody, prep, true, &mut turn, left)
         })();
         (r, req)
     })
@@ -719,11 +740,7 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             let s = if calls.is_empty() { last_status } else { "completed" };
             output.push(message_item(&item_id("msg"), text.as_deref().unwrap_or(""), s));
         }
-        let cut = out.cut_a_call(&sp);
-        for (i, c) in calls.iter().enumerate() {
-            let s = if cut && i + 1 == calls.len() { "incomplete" } else { "completed" };
-            output.push(call_item(&item_id("fc"), &item_id("call"), c, s));
-        }
+        output.extend(calls.iter().map(|c| call_item(&item_id("fc"), &item_id("call"), c)));
         let u = usage(prompt_len, out.cached_tokens, out.completion_tokens, reasoning_tokens(&st, thinking, &out));
         return Ok(Json(response_obj(&base, status, output, u, incomplete, Value::Null)).into_response());
     }
@@ -748,7 +765,6 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
         encrypted,
         calls_sent: 0,
         message_sent: false,
-        last_call_cut: false,
     };
     let started = response_obj(&base, "in_progress", Vec::new(), Value::Null, Value::Null, Value::Null);
     w.send("response.created", json!({"response": started}));
@@ -782,7 +798,6 @@ async fn create_inner(st: Arc<AppState>, body: Bytes) -> Result<Response> {
             return;
         }
         let d = sp.finish(&st2.qwen3, "");
-        w.last_call_cut = out.cut_a_call(&sp);
         if !w.delta(d) {
             return;
         }
@@ -827,8 +842,6 @@ struct ItemWriter {
     encrypted: bool,
     calls_sent: usize,
     message_sent: bool,
-    /// The output ended inside its last call, whose item is then `incomplete`. (All calls come in the last delta.)
-    last_call_cut: bool,
 }
 
 impl ItemWriter {
@@ -911,16 +924,16 @@ impl ItemWriter {
         self.send(name, data)
     }
 
-    fn call(&mut self, c: &ParsedCall, status: &str) -> bool {
+    fn call(&mut self, c: &ParsedCall) -> bool {
         let index = self.output.len();
         let id = item_id("fc");
         let call_id = item_id("call");
         let added = json!({"type": "function_call", "id": id, "call_id": call_id, "name": c.name, "arguments": "", "status": "in_progress"});
-        let item = call_item(&id, &call_id, c, status);
+        let item = call_item(&id, &call_id, c);
         self.calls_sent += 1;
         let ok = self.send("response.output_item.added", json!({"output_index": index, "item": added}))
-            && self.send("response.function_call_arguments.delta", json!({"item_id": id, "output_index": index, "delta": c.arguments}))
-            && self.send("response.function_call_arguments.done", json!({"item_id": id, "output_index": index, "name": c.name, "arguments": c.arguments}))
+            && self.send("response.function_call_arguments.delta", json!({"item_id": id, "output_index": index, "delta": c.sent_arguments()}))
+            && self.send("response.function_call_arguments.done", json!({"item_id": id, "output_index": index, "name": c.name, "arguments": c.sent_arguments()}))
             && self.send("response.output_item.done", json!({"output_index": index, "item": item}));
         self.output.push(item);
         ok
@@ -941,13 +954,7 @@ impl ItemWriter {
         if !self.close("completed") {
             return false;
         }
-        for (i, c) in d.tool_calls.iter().enumerate() {
-            let cut = self.last_call_cut && i + 1 == d.tool_calls.len();
-            if !self.call(c, if cut { "incomplete" } else { "completed" }) {
-                return false;
-            }
-        }
-        true
+        d.tool_calls.iter().all(|c| self.call(c))
     }
 
     /// Ends the output: an empty message item when the model wrote neither

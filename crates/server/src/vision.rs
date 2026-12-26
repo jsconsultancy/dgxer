@@ -1,38 +1,41 @@
 //! Image input, server side: request parsing, validation and token counting.
-//! CPU only: the GPU engine does not see images.
-//!
+//! It runs on the CPU. [`crate::pixels`] decodes the pictures and the engine's
+//! vision tower turns them into rows for the prompt.
 //!
 //! With [`VisionConfig::enabled`] (the `--vision` flag; off by default), the
 //! chat, Anthropic and Responses routes accept images sent inline as
 //! `data:image/<type>;base64,<data>` URIs. For each image the server decodes
 //! the base64, reads the width and height from the PNG, JPEG, GIF or WebP
-//! header (no pixel decoding yet), applies the per-image pixel cap, computes
-//! the Qwen2-VL `smart_resize` grid and so the image's token count, and
+//! header (it decodes no pixels here), refuses one that is too large to decode,
+//! computes the Qwen2-VL `smart_resize` grid and so the image's token count, and
 //! applies the per-request media-token cap. The rendered prompt holds
 //! `<|vision_start|>`, one `<|image_pad|>` per image token and
 //! `<|vision_end|>` where the image stood, so token counts (`/tokenize`,
 //! `/v1/messages/count_tokens`) include the image. Each accepted image is kept
 //! as a [`MediaSpan`] beside the prompt, for the vision tower to fill.
 //!
-//! The vision tower is not built yet, so a generation request that carries an
-//! accepted image is answered with HTTP 501 ([`NOT_BUILT`]). With vision off,
-//! every route behaves as before: image parts become the omitted note
+//! An engine without a vision tower ([`crate::engine::Engine::pictures`]) answers a
+//! generation request that carries an accepted image with HTTP 501
+//! ([`NO_TOWER`]). With vision off, image parts become the omitted note
 //! ([`crate::api::omitted`]).
 //!
 //! Policies this module enforces:
 //!
-//! 1. Caps, configurable per install: [`VisionConfig::max_image_pixels`]
-//!    (default 4,194,304 pixels, 4,096 image tokens) per image and
-//!    [`VisionConfig::max_media_tokens`] (default 16,384) per request. Above
-//!    either the request is rejected with a 400 that names the cap; an image is
-//!    never downscaled to fit, so the client knows what the model saw.
-//! 2. Video is sent as frames (ordinary images); video parts keep the omitted
-//!    note, and there is no `video_url` route.
+//! 1. An image above [`VisionConfig::max_image_pixels`] (default 16,777,216
+//!    pixels, 16,384 image tokens, as in the checkpoints' preprocessor) is made
+//!    smaller, as the reference preprocessor does. An image of more than
+//!    [`MAX_SOURCE_PIXELS`] as sent is rejected from its header. The number
+//!    of image tokens in a request has no limit but the model's context. The
+//!    pixels of all its images together stay within
+//!    [`VisionConfig::max_decoded_bytes`]; above it the request gets a 400.
+//! 2. Video is sent as frames (ordinary images); a video part is not read (in a
+//!    tool result it becomes a note, anywhere else it is a 400), and there is no
+//!    `video_url` route.
 //! 3. Remote image URLs are off: an `http(s)` URL is a 400 ([`REMOTE_DISABLED`]).
 //!
 //! Images are read in user and tool messages, where the chat template puts
-//! them. An image in a system or assistant message keeps the omitted note, as
-//! with vision off (the template rejects images in a system message).
+//! them. An image in a system or assistant message becomes a note that says where
+//! images are read (the template rejects images in a system message).
 
 use std::sync::Arc;
 
@@ -48,10 +51,17 @@ pub const FACTOR: u32 = PATCH * MERGE;
 /// The smallest resized image (`min_pixels` of the checkpoint's preprocessor):
 /// smaller images are scaled up to it, 64 tokens. The default of [`min_pixels`].
 pub const MIN_PIXELS: u64 = 65_536;
-/// Default per-image cap: 4 MP, 4,096 image tokens.
-pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 4_194_304;
-/// Default per-request cap on image tokens.
-pub const DEFAULT_MAX_MEDIA_TOKENS: usize = 16_384;
+/// Default size above which an image is made smaller (`max_pixels` of the
+/// checkpoints' preprocessor): 16,384 image tokens.
+pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 16_777_216;
+/// The largest image as sent, in pixels. Images are untrusted, and a small file
+/// can claim a huge size; the claim is checked before any pixel is decoded. At
+/// 3 bytes a pixel this is 512 MiB. Pillow refuses above the same number.
+pub const MAX_SOURCE_PIXELS: u64 = 178_956_970;
+/// Default limit on the pixels of one request's images, in bytes (4 GiB). An
+/// image token stands for 3,072 bytes, so images that fill a context of
+/// 1,048,576 tokens stay below it.
+pub const DEFAULT_MAX_DECODED_BYTES: u64 = 4 << 30;
 /// `smart_resize` rejects images whose long side is more than this many times
 /// the short side. The default of [`max_aspect_ratio`].
 pub const MAX_ASPECT_RATIO: f64 = 200.0;
@@ -73,26 +83,26 @@ pub const REMOTE_DISABLED: &str =
     "remote image URLs are disabled on this server; send the image inline as a data:image/<type>;base64,<data> URI";
 
 /// The start of the 501 message a generation request with an accepted image gets.
-pub const NOT_BUILT: &str = "image input is parsed but the vision tower is not built yet";
+pub const NO_TOWER: &str = "this server's engine has no vision tower";
 
 /// The literal the checkpoint's chat template emits for one image part.
 pub const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// Server-level image-input settings (`--vision`, `--vision-max-image-pixels`,
-/// `--vision-max-media-tokens`).
+/// `--vision-max-decoded-bytes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VisionConfig {
     /// Accept images; off by default, which keeps every route text-only.
     pub enabled: bool,
-    /// Largest image accepted, in pixels of the image as sent (width x height).
+    /// Largest image the model sees, in pixels; a larger one is made smaller.
     pub max_image_pixels: u64,
-    /// Most image tokens one request may carry, summed over its images.
-    pub max_media_tokens: usize,
+    /// Most bytes of pixels one request's images may take ([`MediaSpan::decoded_bytes`]).
+    pub max_decoded_bytes: u64,
 }
 
 impl Default for VisionConfig {
     fn default() -> Self {
-        Self { enabled: false, max_image_pixels: DEFAULT_MAX_IMAGE_PIXELS, max_media_tokens: DEFAULT_MAX_MEDIA_TOKENS }
+        Self { enabled: false, max_image_pixels: DEFAULT_MAX_IMAGE_PIXELS, max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES }
     }
 }
 
@@ -103,10 +113,45 @@ impl VisionConfig {
         match arg {
             "--vision" => self.enabled = true,
             "--vision-max-image-pixels" => self.max_image_pixels = value()?.trim().parse()?,
-            "--vision-max-media-tokens" => self.max_media_tokens = value()?.trim().parse()?,
+            "--vision-max-decoded-bytes" => self.max_decoded_bytes = value()?.trim().parse()?,
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// The host memory the server's pictures may take, which the check at the server's start counts beside the weights:
+    /// the budget of the pictures held, and the decoders' byte budget at this output limit. Zero with image input off.
+    pub fn host_bytes(&self) -> u64 {
+        if !self.enabled {
+            return 0;
+        }
+        let decoding = crate::pixels::largest_decode_bound(min_pixels(), self.max_image_pixels);
+        crate::intake::PICTURE_MEMORY_BYTES.saturating_add(decoding)
+    }
+
+    /// The most patches of one picture the vision tower takes: what its buffers are sized for at this output limit, in
+    /// squares of four patches.
+    pub fn most_patches(&self) -> usize {
+        (self.max_image_pixels / u64::from(PATCH * PATCH)) as usize / 4 * 4
+    }
+
+    /// Refuses a resized picture of `height` x `width` patches that the tower does not take.
+    fn check_grid(&self, height: u32, width: u32) -> Result<(), String> {
+        let (long, most_long) = (height.max(width) as usize, dgx_model::VISION_MAX_GRID);
+        if long > most_long {
+            return Err(format!(
+                "{long} patches of {PATCH} pixels on its long side, and the vision tower takes at most {most_long} (a smaller \
+                 vision_max_image_pixels avoids this)"
+            ));
+        }
+        let (patches, most) = (height as usize * width as usize, self.most_patches());
+        if patches > most {
+            return Err(format!(
+                "{patches} patches of {PATCH} x {PATCH} pixels, and the vision tower takes at most {most} for one image at this \
+                 vision_max_image_pixels"
+            ));
+        }
+        Ok(())
     }
 
     /// Rejects caps the resize cannot honour.
@@ -117,11 +162,11 @@ impl VisionConfig {
             "--vision-max-image-pixels must be at least {min} (the smallest resized image), got {}",
             self.max_image_pixels
         );
-        anyhow::ensure!(self.max_media_tokens >= 1, "--vision-max-media-tokens must be at least 1");
+        anyhow::ensure!(self.max_decoded_bytes >= 3 * min, "--vision-max-decoded-bytes must be at least {} (one smallest image)", 3 * min);
         Ok(())
     }
 
-    /// The image tokens of the largest accepted image.
+    /// The image tokens of the largest image after the resize.
     pub fn max_image_tokens(&self) -> u64 {
         self.max_image_pixels / u64::from(FACTOR * FACTOR)
     }
@@ -327,7 +372,8 @@ fn webp_size(b: &[u8]) -> Result<(u32, u32), String> {
             }
             Ok((le24(b, 24) + 1, le24(b, 27) + 1))
         }
-        c => Err(format!("the WebP image starts with an unknown chunk '{}'", String::from_utf8_lossy(c))),
+        // The name is the file's bytes: escaped, so that the message stays one line.
+        c => Err(format!("the WebP image starts with an unknown chunk '{}'", c.escape_ascii())),
     }
 }
 
@@ -404,10 +450,10 @@ pub struct MediaSpan {
     /// (t, h, w) in 16-pixel patches, as the processor's `image_grid_thw`.
     pub grid_thw: [u32; 3],
     pub format: ImageFormat,
-    /// The image as sent.
+    /// The image as sent: the header's size, before any EXIF rotation.
     pub width: u32,
     pub height: u32,
-    /// After `smart_resize`.
+    /// After the EXIF orientation and `smart_resize`.
     pub resized_width: u32,
     pub resized_height: u32,
     /// SHA-256 of the encoded image bytes. It identifies the input; it is not a
@@ -418,27 +464,36 @@ pub struct MediaSpan {
 }
 
 impl MediaSpan {
+    /// The bytes of the image's pixels at 3 bytes each, as sent or resized, whichever is larger. A small image is scaled up, so
+    /// its size as sent alone would not bound the tokens of a request with very many of them.
+    pub fn decoded_bytes(&self) -> u64 {
+        let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
+        3 * area(self.width, self.height).max(area(self.resized_width, self.resized_height))
+    }
+
     pub fn digest_hex(&self) -> String {
         self.digest.iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
 /// Decodes and checks one image URL against `cfg`: inline `data:` URI, a
-/// known header, the per-image pixel cap (never downscaled past it), then the
-/// resize. The span's `offset` is set when the prompt is encoded.
+/// known header, the limit for images as sent ([`MAX_SOURCE_PIXELS`]), then the
+/// resize, which makes an image above `max_image_pixels` smaller. The resize takes
+/// the image as its EXIF orientation turns it, as the reference does. The span's
+/// `offset` is set when the prompt is encoded.
 pub fn parse_image(url: &str, cfg: &VisionConfig) -> Result<MediaSpan, String> {
     let data = decode_data_uri(url)?;
     let (format, width, height) = image_size(&data)?;
     let pixels = u64::from(width) * u64::from(height);
-    if pixels > cfg.max_image_pixels {
+    if pixels > MAX_SOURCE_PIXELS {
         return Err(format!(
-            "the image is {width}x{height} ({pixels} pixels), above this server's per-image cap of {} pixels \
-             (max_image_pixels, {} image tokens); images are not downscaled, so send a smaller one",
-            cfg.max_image_pixels,
-            cfg.max_image_tokens()
+            "the image is {width}x{height} ({pixels} pixels); this server reads images of up to {MAX_SOURCE_PIXELS} pixels"
         ));
     }
-    let (rh, rw) = smart_resize(height, width, FACTOR, min_pixels(), cfg.max_image_pixels)?;
+    // Orientations 5 to 8 swap the sides.
+    let (upright_w, upright_h) = if crate::pixels::exif_orientation(&data) >= 5 { (height, width) } else { (width, height) };
+    let (rh, rw) = smart_resize(upright_h, upright_w, FACTOR, min_pixels(), cfg.max_image_pixels)?;
+    cfg.check_grid(rh / PATCH, rw / PATCH).map_err(|why| format!("the image is {width}x{height}; resized to {rw}x{rh} it is {why}"))?;
     let digest = sha256(&data);
     Ok(MediaSpan {
         offset: 0,
@@ -454,22 +509,22 @@ pub fn parse_image(url: &str, cfg: &VisionConfig) -> Result<MediaSpan, String> {
     })
 }
 
-/// The 400 message when a request's images, `total` tokens, pass the
-/// per-request cap; `None` within it.
-pub fn check_media_tokens(total: usize, cfg: &VisionConfig) -> Option<String> {
-    (total > cfg.max_media_tokens).then(|| {
+/// The 400 message when the pixels of a request's images, `total` bytes, pass
+/// the limit; `None` within it.
+pub fn check_decoded_bytes(total: u64, cfg: &VisionConfig) -> Option<String> {
+    (total > cfg.max_decoded_bytes).then(|| {
         format!(
-            "the request's images take {total} media tokens, above this server's per-request cap of {} media tokens (max_media_tokens)",
-            cfg.max_media_tokens
+            "the request's images take more than {} bytes as pixels, this server's limit for one request (vision_max_decoded_bytes)",
+            cfg.max_decoded_bytes
         )
     })
 }
 
 /// The 501 answer to a generation request with accepted images.
-pub fn not_built_message(media: &[MediaSpan]) -> String {
+pub fn no_tower_message(media: &[MediaSpan]) -> String {
     let tokens: usize = media.iter().map(|m| m.tokens).sum();
     format!(
-        "{NOT_BUILT}: this server cannot generate from images yet ({} image(s), {tokens} media tokens accepted); \
+        "{NO_TOWER}, so it cannot answer a request with images ({} image(s), {tokens} media tokens accepted); \
          send the request without images, or count its tokens with /tokenize or /v1/messages/count_tokens",
         media.len()
     )
@@ -794,18 +849,21 @@ mod tests {
     #[test]
     fn smart_resize_matches_the_reference() {
         // (height, width) -> (resized height, resized width, tokens), computed
-        // with transformers' smart_resize formula (factor 32, min 65,536, max 4,194,304).
+        // with transformers' smart_resize formula (factor 32, min 65,536, max 16,777,216).
         let cases = [
             ((2048, 2048), (2048, 2048, 4096)),
             ((224, 224), (256, 256, 64)),
             ((1080, 1920), (1088, 1920, 2040)),
             ((48, 80), (224, 352, 77)),
-            ((145, 28926), (128, 28896, 3612)),
+            ((145, 28926), (160, 28928, 4520)),
             ((1, 1), (256, 256, 64)),
             ((100, 20000), (96, 20000, 1875)),
             ((768, 1024), (768, 1024, 768)),
             ((480, 640), (480, 640, 300)),
-            ((4000, 3000), (2336, 1760, 4015)),
+            ((4000, 3000), (4000, 3008, 11750)),
+            ((4096, 4096), (4096, 4096, 16384)),
+            ((4097, 4096), (4096, 4096, 16384)),
+            ((8000, 6000), (4704, 3520, 16170)),
         ];
         for ((h, w), (rh, rw, n)) in cases {
             let r = smart_resize(h, w, FACTOR, MIN_PIXELS, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
@@ -818,30 +876,37 @@ mod tests {
     }
 
     #[test]
-    fn image_pixel_cap_exact_passes_one_over_fails() {
+    fn an_image_over_the_limit_is_made_smaller() {
         let cfg = VisionConfig { enabled: true, ..VisionConfig::default() };
-        let at = parse_image(&data_uri("image/png", &png(2048, 2048)), &cfg).unwrap();
-        assert_eq!((at.tokens, at.grid_thw, at.format), (4096, [1, 128, 128], ImageFormat::Png));
-        // 4,194,305 pixels: one over the cap.
-        let e = parse_image(&data_uri("image/png", &png(4_194_305, 1)), &cfg).unwrap_err();
-        assert!(e.contains("per-image cap of 4194304 pixels") && e.contains("max_image_pixels"), "{e}");
-        let e = parse_image(&data_uri("image/png", &png(2049, 2048)), &cfg).unwrap_err();
-        assert!(e.contains("2049x2048 (4196352 pixels)") && e.contains("4194304"), "{e}");
-        // A configured cap is named.
+        let at = parse_image(&data_uri("image/png", &png(4096, 4096)), &cfg).unwrap();
+        assert_eq!((at.tokens, at.grid_thw, at.format), (16_384, [1, 256, 256], ImageFormat::Png));
+        let s = parse_image(&data_uri("image/png", &png(8000, 6000)), &cfg).unwrap();
+        assert_eq!((s.width, s.height, s.resized_width, s.resized_height, s.tokens), (8000, 6000, 4704, 3520, 16170));
+        // A limit of the server's own.
         let small = VisionConfig { enabled: true, max_image_pixels: 1_000_000, ..VisionConfig::default() };
-        assert!(parse_image(&data_uri("image/png", &png(1000, 1000)), &small).is_ok());
-        let e = parse_image(&data_uri("image/png", &png(1001, 1000)), &small).unwrap_err();
-        assert!(e.contains("per-image cap of 1000000 pixels") && e.contains("976 image tokens"), "{e}");
+        let s = parse_image(&data_uri("image/png", &png(1001, 1000)), &small).unwrap();
+        assert_eq!((s.resized_width, s.resized_height, s.tokens), (992, 992, 961));
     }
 
     #[test]
-    fn media_token_cap_exact_passes_one_over_fails() {
-        let cfg = VisionConfig::default();
-        assert_eq!(check_media_tokens(16_384, &cfg), None);
-        let e = check_media_tokens(16_385, &cfg).unwrap();
-        assert!(e.contains("16385 media tokens") && e.contains("per-request cap of 16384 media tokens (max_media_tokens)"), "{e}");
-        let small = VisionConfig { max_media_tokens: 100, ..cfg };
-        assert!(check_media_tokens(101, &small).unwrap().contains("cap of 100 media tokens"));
+    fn an_image_too_large_to_decode_is_refused_from_its_header() {
+        let cfg = VisionConfig { enabled: true, ..VisionConfig::default() };
+        assert!(parse_image(&data_uri("image/png", &png(17_895_697, 10)), &cfg).unwrap_err().contains("aspect ratio"), "at the limit: the next check answers");
+        let e = parse_image(&data_uri("image/png", &png(13_378, 13_378)), &cfg).unwrap_err();
+        assert!(e.contains("13378x13378 (178970884 pixels)") && e.contains("178956970"), "{e}");
+        assert!(parse_image(&data_uri("image/png", &png(13_377, 13_377)), &cfg).is_ok());
+    }
+
+    #[test]
+    fn decoded_bytes_count_the_larger_size_and_the_limit_is_exact() {
+        let cfg = VisionConfig { enabled: true, max_decoded_bytes: 3 * 65_536, ..VisionConfig::default() };
+        let bytes = |w, h| parse_image(&data_uri("image/png", &png(w, h)), &cfg).unwrap().decoded_bytes();
+        assert_eq!(bytes(1, 1), 3 * 65_536, "scaled up to 256x256");
+        assert_eq!(bytes(8000, 6000), 3 * 48_000_000, "as sent, before it is made smaller");
+        assert_eq!(check_decoded_bytes(3 * 65_536, &cfg), None);
+        assert!(check_decoded_bytes(3 * 65_536 + 1, &cfg).unwrap().contains("more than 196608 bytes as pixels"));
+        // Images that fill the largest context stay below the default.
+        assert!(1_048_576 * 3 * u64::from(FACTOR * FACTOR) < DEFAULT_MAX_DECODED_BYTES);
     }
 
     #[test]
@@ -854,6 +919,28 @@ mod tests {
         assert_eq!(s.digest, sha256(&bytes));
         assert_eq!(&*s.data, &bytes[..]);
         assert_eq!(s.digest_hex().len(), 64);
+    }
+
+    /// [`jpeg`] with an EXIF orientation.
+    fn turned_jpeg(width: u16, height: u16, orientation: u8) -> Vec<u8> {
+        // An APP1 segment: "Exif", then a big-endian TIFF block whose one entry is the orientation.
+        let mut app1 = vec![0xFF, 0xE1, 0, 34];
+        app1.extend_from_slice(b"Exif\0\0MM\0*");
+        app1.extend_from_slice(&[0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, 0, 0, 0, 0]);
+        let mut b = jpeg(width, height, 0xC0);
+        b.splice(2..2, app1);
+        b
+    }
+
+    #[test]
+    fn exif_orientations_5_to_8_turn_the_grid() {
+        let cfg = VisionConfig { enabled: true, ..VisionConfig::default() };
+        for orientation in 1..=8 {
+            let s = parse_image(&data_uri("image/jpeg", &turned_jpeg(1920, 1080, orientation)), &cfg).unwrap();
+            let (grid, resized) = if orientation < 5 { ([1, 68, 120], (1920, 1088)) } else { ([1, 120, 68], (1088, 1920)) };
+            assert_eq!((s.grid_thw, (s.resized_width, s.resized_height)), (grid, resized), "orientation {orientation}");
+            assert_eq!((s.width, s.height, s.tokens), (1920, 1080, 2040), "orientation {orientation}");
+        }
     }
 
     #[test]
@@ -871,16 +958,16 @@ mod tests {
     fn config_flags_and_validation() {
         let mut c = VisionConfig::default();
         assert!(!c.enabled);
-        assert_eq!((c.max_image_pixels, c.max_media_tokens, c.max_image_tokens()), (4_194_304, 16_384, 4096));
+        assert_eq!((c.max_image_pixels, c.max_decoded_bytes, c.max_image_tokens()), (16_777_216, 4_294_967_296, 16_384));
         assert!(c.parse_flag("--vision", || unreachable!()).unwrap());
         assert!(c.parse_flag("--vision-max-image-pixels", || Ok("1000000".into())).unwrap());
-        assert!(c.parse_flag("--vision-max-media-tokens", || Ok("2048".into())).unwrap());
+        assert!(c.parse_flag("--vision-max-decoded-bytes", || Ok("2000000".into())).unwrap());
         assert!(!c.parse_flag("--port", || unreachable!()).unwrap());
-        assert_eq!(c, VisionConfig { enabled: true, max_image_pixels: 1_000_000, max_media_tokens: 2048 });
-        assert!(c.parse_flag("--vision-max-media-tokens", || Ok("x".into())).is_err());
+        assert_eq!(c, VisionConfig { enabled: true, max_image_pixels: 1_000_000, max_decoded_bytes: 2_000_000 });
+        assert!(c.parse_flag("--vision-max-decoded-bytes", || Ok("x".into())).is_err());
         c.validate().unwrap();
         assert!(VisionConfig { max_image_pixels: 65_535, ..c }.validate().is_err());
-        assert!(VisionConfig { max_media_tokens: 0, ..c }.validate().is_err());
+        assert!(VisionConfig { max_decoded_bytes: 196_607, ..c }.validate().is_err());
     }
 
     #[test]
@@ -915,6 +1002,24 @@ mod tests {
 }
 
 /// The worked examples of `crates/server/docs/vision-image-resize.md`, one test per row.
+#[cfg(test)]
+mod host_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn the_sum_follows_the_constants() {
+        for max_image_pixels in [DEFAULT_MAX_IMAGE_PIXELS, 1 << 30] {
+            let on = VisionConfig { enabled: true, max_image_pixels, ..VisionConfig::default() };
+            let decoding = crate::pixels::largest_decode_bound(min_pixels(), max_image_pixels);
+            assert_eq!(on.host_bytes(), crate::intake::PICTURE_MEMORY_BYTES + decoding);
+            assert_eq!(VisionConfig { enabled: false, ..on }.host_bytes(), 0);
+        }
+        // As the recipes start the server: between 6 and 7 GiB.
+        let default = VisionConfig { enabled: true, ..VisionConfig::default() }.host_bytes();
+        assert!((6 << 30..7 << 30).contains(&default), "{default}");
+    }
+}
+
 #[cfg(test)]
 mod resize_spec_tests {
     use super::*;

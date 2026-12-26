@@ -9,10 +9,10 @@ pass=0; fail=0
 ok()  { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1"; }
 
-# 1. The real run: rc 0, 161 shipped of 166, all five exclusions named, the AND terms after an OR election kept.
+# 1. The real run: rc 0, 177 shipped of 182, all five exclusions named, the AND terms after an OR election kept.
 out=$(python3 -I "$ROOT/tools/collect-licenses.py" "$T/real" 2>&1); rc=$?
 [[ $rc == 0 ]] && ok "real run rc 0" || bad "real run rc $rc: $out"
-grep -q '^shipped (aarch64-unknown-linux-gnu resolve graph): 161 crates$' "$T/real/RECONCILE.txt" && ok "161 shipped" || bad "shipped count: $(cat "$T/real/RECONCILE.txt")"
+grep -q '^shipped (aarch64-unknown-linux-gnu resolve graph): 177 crates$' "$T/real/RECONCILE.txt" && ok "177 shipped" || bad "shipped count: $(cat "$T/real/RECONCILE.txt")"
 [[ $(grep -c '^excluded: ' "$T/real/RECONCILE.txt") == 5 ]] && ok "5 exclusions named" || bad "exclusions: $(grep excluded "$T/real/RECONCILE.txt")"
 idx() { awk -F'\t' -v c="$1" '$1 == c {print $4}' "$T/real/INDEX.tsv"; }
 [[ $(idx unicode-ident) == "MIT AND Unicode-3.0" ]] && ok "unicode-ident keeps AND Unicode-3.0" || bad "unicode-ident: $(idx unicode-ident)"

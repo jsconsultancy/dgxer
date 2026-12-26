@@ -5,6 +5,7 @@ pub mod config;
 pub mod index;
 
 pub use config::{ModelConfig, TextConfig};
+pub use dgx_shapes::VISION_MAX_GRID;
 pub use index::{CheckpointIndex, Component, Shard, TensorEntry};
 
 use std::path::PathBuf;

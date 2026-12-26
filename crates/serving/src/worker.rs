@@ -16,6 +16,8 @@ use dgx_spec::sample::SampleSeq;
 use tokio::sync::mpsc;
 
 use crate::admit_gate::{AdmitGate, Mark, PARK, Wake, park};
+use crate::pictures::{ReqMedia, Seen, Sight, gives_way};
+use crate::tower::{GpuTower, OnStream};
 use crate::robust::Robust;
 use crate::sample::{self, Rng};
 
@@ -441,13 +443,15 @@ struct Req {
     arrived: Option<std::time::Instant>,
     /// Admissions of this request refused for KV pages (DGX_KV_TRACE prints them).
     refusals: u64,
+    /// The prompt's pictures.
+    media: Option<Box<ReqMedia>>,
 }
 
 impl Req {
     fn new(id: RequestId, r: GenerateRequest, tx: mpsc::UnboundedSender<EngineEvent>, cached: Arc<AtomicUsize>, ticket: WaitTicket) -> Self {
         let seed = r.params.seed.unwrap_or(id.wrapping_mul(0x2545f4914f6cdd1d));
         let arrived = admit_trace().then(std::time::Instant::now);
-        Self { id, prompt: r.prompt, params: r.params, grammar: r.grammar, tx, emitted: 0, generated: Vec::new(), rng: Rng::new(seed), cached, ticket: Some(ticket), arrived, refusals: 0 }
+        Self { id, prompt: r.prompt, params: r.params, grammar: r.grammar, tx, emitted: 0, generated: Vec::new(), rng: Rng::new(seed), cached, ticket: Some(ticket), arrived, refusals: 0, media: None }
     }
 
     fn end(&self, reason: FinishReason) {
@@ -458,6 +462,22 @@ impl Req {
         let _ = self.tx.send(EngineEvent::Error(msg));
     }
 
+    /// The prompt as the prefix cache sees it, one id per token.
+    fn key(&self) -> &[u32] {
+        self.media.as_ref().map_or(&self.prompt, |m| &m.key)
+    }
+
+    fn holds_rows(&self) -> bool {
+        self.media.as_ref().is_some_and(|m| m.holds_rows())
+    }
+
+    /// The request waited too long: it ends with [`EngineEvent::Unavailable`].
+    fn expire(mut self) {
+        dbg_line!("req {} timed out waiting", self.id);
+        // Out of the count before the client hears of it.
+        let msg = self.ticket.take().unwrap().timeout_message();
+        let _ = self.tx.send(EngineEvent::Unavailable(msg));
+    }
 
     /// Sends `tok`; returns why the request ends after it, if it does.
     fn emit(&mut self, tok: u32, logprobs: Option<dgx_server::engine::TokenLogprobs>) -> Option<FinishReason> {
@@ -550,10 +570,14 @@ fn called_away(inbox: &std_mpsc::Receiver<Msg>, early: &mut Vec<Msg>, busy: bool
     client_gone || !early.is_empty()
 }
 
-/// Whether the request that has waited longest is past the queue timeout. Requests wait in submission order and share one
-/// timeout, so the front of the queue expires first. Without a timeout this reads no clock and is false.
+/// The first request in `waiting` past the queue timeout. A request joins the queue for a lane when its pictures are
+/// ready, so an older one can stand behind a younger one. Without a timeout this reads no clock.
+fn first_expired(waiting: &VecDeque<Req>) -> Option<usize> {
+    waiting.iter().position(|r| r.ticket.as_ref().is_some_and(WaitTicket::expired))
+}
+
 fn front_expired(waiting: &VecDeque<Req>) -> bool {
-    waiting.front().is_some_and(|r| r.ticket.as_ref().is_some_and(WaitTicket::expired))
+    first_expired(waiting).is_some()
 }
 
 /// Whether an open prompt's client has gone, or has cancelled it and still holds the handle (`cancels`:
@@ -574,6 +598,11 @@ struct Worker {
     mb: Box<Mailbox>,
     mr: Option<MultiRound>,
     waiting: VecDeque<Req>,
+    /// Requests whose pictures have no encoder rows yet, oldest first ([`crate::pictures`]). They join `waiting` when
+    /// they have them.
+    seeing: VecDeque<Req>,
+    /// The vision tower. None: the engine takes no pictures.
+    eyes: Option<Eyes>,
     lanes: Vec<Option<Running>>,
     /// The prompts of the open pass: one, or several in a packed pass (each
     /// then fits in that one pass). Empty: no pass open.
@@ -619,10 +648,28 @@ struct Worker {
     prompt_pending: Vec<Option<PromptPending>>,
     /// Per lane: a release that waits for the lane's prompt-end check (`Some(finished)`; [`release_or_defer`]).
     release_deferred: Vec<Option<bool>>,
+    /// The event that the hang watch's next beat waits for, and when it was recorded ([`Worker::beat`]).
+    marked: Option<(dgx_gpu::Event, std::time::Instant)>,
     /// Test builds only: the fault hooks.
     #[cfg(feature = "debug-poison")]
     debug: DebugHooks,
 }
+
+/// The vision tower and its schedule.
+struct Eyes {
+    sight: Sight,
+    gpu: GpuTower,
+}
+
+impl Eyes {
+    /// The schedule, and the tower on the engine's stream.
+    fn split<'a>(&'a mut self, eng: &'a Gpu) -> (&'a mut Sight, OnStream<'a>) {
+        (&mut self.sight, OnStream { gpu: &mut self.gpu, eng })
+    }
+}
+
+/// The least time between two events of [`Worker::beat`].
+const BEAT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Test builds only (cargo feature `debug-poison`, never in a release image; the release BIN gate counts these
 /// variable names at 0): one-shot fault hooks for the engine tests.
@@ -798,7 +845,7 @@ fn health_clean_rounds_from_env() -> anyhow::Result<u32> {
 }
 
 /// The worker's reset failed (a CUDA API error while recovering from a device error): the process exits with
-/// [`crate::EXIT_WORKER_RESET_FAILED`] rather than serve on a context it cannot trust (see [`crate::CudaEngine::start`]).
+/// [`crate::EXIT_WORKER_RESET_FAILED`] rather than serve on a context it cannot trust ([`Worker::stopped`]).
 #[derive(Debug)]
 pub(crate) struct ResetFailed(pub String);
 
@@ -810,7 +857,11 @@ impl std::fmt::Display for ResetFailed {
 
 impl std::error::Error for ResetFailed {}
 
-pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>, cfg: WorkerConfig) -> anyhow::Result<()> {
+pub(crate) fn run(mut eng: Gpu, vision: Option<crate::Vision>, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>, cfg: WorkerConfig) -> anyhow::Result<()> {
+    let eyes = match vision {
+        Some(v) => Some(Eyes { sight: Sight::new(eng.options().max_ctx, v.index, v.patches)?, gpu: GpuTower::new(v.tower) }),
+        None => None,
+    };
     counts.robust.set_clean_rounds(health_clean_rounds_from_env()?);
     // Pass buffers for the longest pass, now: a reallocation later would wait for the stream.
     eng.prefill_reserve(cfg.pass_rows.min(eng.options().max_ctx))?;
@@ -856,6 +907,8 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         mb: Box::default(),
         mr,
         waiting: VecDeque::new(),
+        seeing: VecDeque::new(),
+        eyes,
         lanes: (0..lanes).map(|_| None).collect(),
         pf: Vec::new(),
         layer_credit: 0,
@@ -874,11 +927,31 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         pending: (0..lanes).map(|_| None).collect(),
         prompt_pending: (0..lanes).map(|_| None).collect(),
         release_deferred: vec![None; lanes],
+        marked: None,
         #[cfg(feature = "debug-poison")]
         debug: DebugHooks::from_env()?,
     };
     // Warm-up done: /health answers 200 from here on (while this thread runs).
     counts.ready.store(true, Ordering::Release);
+    // The worker outlives a panic of its loop: dropping it would free device memory, which can wait on the stream for ever.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(&mut w, &counts))) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => w.stopped(e),
+        Err(_) => w.stopped(anyhow::anyhow!("the worker panicked (the message is above)")),
+    }
+    if let Err(e) = w.shutdown() {
+        eprintln!("dgx-engine: the worker's last rounds did not finish: {e:#}");
+    }
+    Ok(())
+}
+
+/// The process exit code for the error that ended the worker's loop.
+fn exit_code(e: &anyhow::Error) -> i32 {
+    if e.downcast_ref::<ResetFailed>().is_some() { crate::EXIT_WORKER_RESET_FAILED } else { crate::EXIT_WORKER_STOPPED }
+}
+
+/// The worker's loop. It returns Ok when the server has closed the channel, and an error when it cannot go on.
+fn serve(w: &mut Worker, counts: &Counts) -> anyhow::Result<()> {
     let mut pool = dgx_sched::PoolUse::default();
     let loop_trace = dgx_ple::trace::ple_trace();
     if loop_trace || admit_trace() {
@@ -888,13 +961,15 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         if let Some(why) = w.ple_failure() {
             w.reader_failed(why);
         }
-        let host_idle = w.waiting.is_empty() && w.pf.is_empty() && w.lanes.iter().all(Option::is_none) && w.pending.iter().all(Option::is_none) && w.prompt_pending.iter().all(Option::is_none);
+        let host_idle = w.waiting.is_empty() && w.seeing.is_empty() && w.pf.is_empty() && w.lanes.iter().all(Option::is_none) && w.pending.iter().all(Option::is_none) && w.prompt_pending.iter().all(Option::is_none);
         let mut msgs = std::mem::take(&mut w.early);
         if msgs.is_empty() && host_idle && !w.mr.as_ref().is_some_and(|m| m.busy()) {
+            counts.progress.working(false);
             match w.inbox.recv() {
                 Ok(m) => msgs.push(m),
-                Err(_) => return w.shutdown(),
+                Err(_) => return Ok(()),
             }
+            counts.progress.working(true);
             // Batch admission: requests of a burst reach the channel a few ms apart;
             // wait for them so that they share the first pass.
             if w.packing() {
@@ -912,6 +987,12 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         {
             msgs.push(m);
         }
+        // Only the vision tower works, with batches of steps queued. A shorter sleep, so that the next batch is in time.
+        if w.only_sees()
+            && let Some(m) = park(&w.inbox, PARK / 5)
+        {
+            msgs.push(m);
+        }
         // Rounds in flight: no waiting here. The round driver needs prompt polls (the
         // next round's PLE rows go to the reader when a round publishes, a draft
         // token's rows as soon as it is sampled), so the loop spins like multi_check.
@@ -919,12 +1000,16 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
             match w.inbox.try_recv() {
                 Ok(m) => msgs.push(m),
                 Err(std_mpsc::TryRecvError::Empty) => break,
-                Err(std_mpsc::TryRecvError::Disconnected) => return w.shutdown(),
+                Err(std_mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
         for m in msgs {
             match m {
-                Msg::Submit(id, req, tx, cached, ticket) => w.waiting.push_back(Req::new(id, *req, tx, cached, ticket)),
+                Msg::Submit(id, req, tx, cached, ticket) => {
+                    if let Some(r) = w.received(id, *req, tx, cached, ticket) {
+                        w.waiting.push_back(r)
+                    }
+                }
                 Msg::Cancel(id) => {
                     counts.cancel_taken(id);
                     w.cancel(id)?
@@ -933,12 +1018,15 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         }
         w.fail_if_reader_failed();
         w.drop_closed()?;
+        w.beat()?;
         w.expire_waiting();
         w.poll_inserts()?;
         // A PLE reader failure surfaces as an error from any of these (a refused submission) or, with nothing
         // submitted, through its failure cell: either way the worker fails every request and exits the process.
         // DGX_PLE_TRACE: the three calls' times, as a [loop-t] line when together they reach LOOP_MIN_MS.
         let lt0 = loop_trace.then(std::time::Instant::now);
+        let r = w.see();
+        w.check_reader(r)?;
         let r = w.admit().map_err(anyhow::Error::from);
         w.check_reader(r)?;
         let lt1 = loop_trace.then(std::time::Instant::now);
@@ -956,7 +1044,7 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
         }
         let running = w.lanes.iter().flatten().filter(|r| !matches!(r.kind, Kind::Round { stopping: Some(_) })).count() + w.pf.iter().filter(|p| !p.cancelled).count();
         counts.running.store(running, Ordering::Relaxed);
-        counts.waiting.store(w.waiting.len(), Ordering::Relaxed);
+        counts.waiting.store(w.waiting.len() + w.seeing.len(), Ordering::Relaxed);
         let now = w.sched.pool_use();
         if now != pool {
             pool = now;
@@ -985,6 +1073,19 @@ pub(crate) fn run(mut eng: Gpu, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>
 }
 
 impl Worker {
+    /// Tells the hang watch ([`crate::hang_watch`]) that the GPU still finishes work: an event recorded on the stream is
+    /// done. The next one follows [`BEAT_EVERY`] after it, so the rounds pay for one event a second.
+    fn beat(&mut self) -> anyhow::Result<()> {
+        if let Some((e, at)) = &self.marked {
+            if at.elapsed() < BEAT_EVERY || !e.query()? {
+                return Ok(());
+            }
+            self.counts.progress.beat();
+        }
+        self.marked = Some((self.eng.stream_event()?, std::time::Instant::now()));
+        Ok(())
+    }
+
     /// Why the PLE reader is not serving: its failure cell (a failed read, a panic, a stall the supervisor flagged),
     /// or the round driver's record of a submission the reader refused. None while it serves.
     fn ple_failure(&self) -> Option<String> {
@@ -997,7 +1098,7 @@ impl Worker {
         fail_unread(&self.inbox, msg);
         // The cancels among those messages do not reach the loop, which would have cleared their notes.
         self.counts.cancels.lock().unwrap().clear();
-        for r in std::mem::take(&mut self.waiting) {
+        for r in std::mem::take(&mut self.waiting).into_iter().chain(std::mem::take(&mut self.seeing)) {
             r.fail(msg.to_string());
         }
         for p in self.pf.iter().filter(|p| !p.cancelled) {
@@ -1012,16 +1113,32 @@ impl Worker {
     /// engine is not dropped: freeing device memory would wait on a stream that may never drain.
     fn reader_failed(&mut self, why: String) -> ! {
         let msg = format!("the PLE reader failed: {why}; the server is exiting for a restart");
-        eprintln!("dgx-engine: {msg}; exit code {}", crate::ple_watch::EXIT_PLE_FAILED);
-        self.fail_everything(&msg);
+        let code = crate::ple_watch::EXIT_PLE_FAILED;
+        self.fail_and_exit(&msg, format!("dgx-engine: {msg}; exit code {code}"), code)
+    }
+
+    /// The worker's loop ended on an error or a panic. After a failed CUDA call the context cannot be trusted, and there
+    /// is no in-process re-init: fail every request and exit the process ([`exit_code`]) for a supervisor to restart it.
+    fn stopped(&mut self, e: anyhow::Error) -> ! {
+        self.fail_if_reader_failed();
+        let code = exit_code(&e);
+        let line = format!("dgx-engine: the worker stopped: {e:#}; exiting with code {code}");
+        self.fail_and_exit("the engine stopped on an error; the server is exiting for a restart", line, code)
+    }
+
+    /// Sends `msg` as an error to every request, writes `line` to the log, waits for the server to send the errors on, and
+    /// exits the process. The requests come first, and a log that cannot be written changes nothing.
+    fn fail_and_exit(&mut self, msg: &str, line: String, code: i32) -> ! {
+        self.fail_everything(msg);
+        crate::log::say_aside(line);
         // The flush wait: the server sends the error events meanwhile. A request that reached the channel just
         // before the submit check saw the failure gets its error event here too.
         let until = std::time::Instant::now() + crate::ple_watch::FLUSH;
         while std::time::Instant::now() < until {
-            fail_unread(&self.inbox, &msg);
+            fail_unread(&self.inbox, msg);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::process::exit(crate::ple_watch::EXIT_PLE_FAILED)
+        std::process::exit(code)
     }
 
     /// RELEASE_INVARIANT (ple_watch.rs) 2 and 3: after a reader failure the exit watch releases the device waits, so
@@ -1065,6 +1182,8 @@ impl Worker {
     fn cancel(&mut self, id: RequestId) -> anyhow::Result<()> {
         if let Some(i) = self.waiting.iter().position(|r| r.id == id) {
             self.waiting.remove(i).unwrap().end(FinishReason::Cancelled);
+        } else if let Some(i) = self.seeing.iter().position(|r| r.id == id) {
+            self.unsee(i).end(FinishReason::Cancelled);
         } else if let Some(i) = self.pf.iter().position(|p| p.req.id == id) {
             if self.pf.len() > 1 {
                 // A packed pass runs on: the lane is released when it finishes.
@@ -1098,7 +1217,7 @@ impl Worker {
 
     /// Requests whose handle was dropped without a cancel.
     fn drop_closed(&mut self) -> anyhow::Result<()> {
-        let mut ids: Vec<RequestId> = self.waiting.iter().filter(|r| r.tx.is_closed()).map(|r| r.id).collect();
+        let mut ids: Vec<RequestId> = self.waiting.iter().chain(&self.seeing).filter(|r| r.tx.is_closed()).map(|r| r.id).collect();
         ids.extend(self.pf.iter().filter(|p| !p.cancelled && p.req.tx.is_closed()).map(|p| p.req.id));
         ids.extend(
             self.lanes.iter().flatten().filter(|r| r.req.tx.is_closed() && !matches!(r.kind, Kind::Round { stopping: Some(_) })).map(|r| r.req.id),
@@ -1110,16 +1229,113 @@ impl Worker {
     }
 
     /// Ends the waiting requests past the queue timeout with
-    /// [`EngineEvent::Unavailable`]. Requests wait in submission order, so the
-    /// oldest is first; without a timeout this reads no clock.
+    /// [`EngineEvent::Unavailable`]. Without a timeout this reads no clock.
     fn expire_waiting(&mut self) {
-        while front_expired(&self.waiting) {
-            let mut r = self.waiting.pop_front().unwrap();
-            dbg_line!("req {} timed out waiting", r.id);
-            // Out of the count before the client hears of it.
-            let msg = r.ticket.take().unwrap().timeout_message();
-            let _ = r.tx.send(EngineEvent::Unavailable(msg));
+        if self.cfg.queue.timeout.is_none() {
+            return;
         }
+        while let Some(i) = first_expired(&self.waiting) {
+            self.waiting.remove(i).unwrap().expire();
+        }
+        while let Some(i) = first_expired(&self.seeing) {
+            self.unsee(i).expire();
+        }
+    }
+
+    /// A request from the channel: returned if it can wait for a lane now. One whose pictures have no encoder rows yet
+    /// waits for the vision tower, and one that cannot run ends here.
+    fn received(&mut self, id: RequestId, mut r: GenerateRequest, tx: mpsc::UnboundedSender<EngineEvent>, cached: Arc<AtomicUsize>, ticket: WaitTicket) -> Option<Req> {
+        let pictures = std::mem::take(&mut r.pictures);
+        let mut req = Req::new(id, r, tx, cached, ticket);
+        if pictures.is_empty() {
+            return Some(req);
+        }
+        // Before any work on the pictures. Admission checks the length of the other prompts.
+        let usable = crate::usable_context(self.eng.options().max_ctx, self.eng.options().seq_rows);
+        if req.prompt.len() >= usable {
+            req.fail(too_long(req.prompt.len(), usable));
+            return None;
+        }
+        match ReqMedia::new(&req.prompt, pictures, self.eyes.as_mut().map(|e| &mut e.sight.store)) {
+            Ok(m) => req.media = m,
+            Err(e) => {
+                let _ = req.tx.send(e);
+                return None;
+            }
+        }
+        if req.media.as_ref().is_some_and(|m| !m.ready()) {
+            dbg_line!("req {id} waits for the vision tower");
+            self.seeing.push_back(req);
+            return None;
+        }
+        Some(req)
+    }
+
+    /// Takes a request out of the queue for the vision tower, and its run and its room with it.
+    fn unsee(&mut self, i: usize) -> Req {
+        let mut r = self.seeing.remove(i).expect("the caller found it there");
+        if let (Some(eyes), Some(m)) = (self.eyes.as_mut(), r.media.as_mut()) {
+            let (sight, mut tower) = eyes.split(&self.eng);
+            sight.drop_request(r.id, m, &mut tower);
+        }
+        r
+    }
+
+    /// Whether only the vision tower has work, and it has enough for now.
+    fn only_sees(&self) -> bool {
+        !self.seeing.is_empty()
+            && self.waiting.is_empty()
+            && self.pf.is_empty()
+            && self.lanes.iter().all(Option::is_none)
+            && !self.mr.as_ref().is_some_and(|m| m.busy())
+    }
+
+    /// Goes on with the pictures of the requests in `seeing`, and hands the ready ones to admission.
+    fn see(&mut self) -> anyhow::Result<()> {
+        if self.seeing.is_empty() {
+            return Ok(());
+        }
+        // The launch queue's rule: a poll before every burst, and at most one round queued beside it (spec_round queues
+        // no second one while a request waits here).
+        if let Some(mr) = self.mr.as_mut() {
+            let ev = mr.poll(&mut self.eng);
+            if let Err(bits) = check_rounds(&ev) {
+                return self.reset_worker(bits);
+            }
+            self.deliver(ev);
+            if self.mr.as_ref().is_some_and(|m| m.in_flight() > 1) {
+                return Ok(());
+            }
+        }
+        // An open pass goes on alone until it has joined its PLE round.
+        if !self.pf.is_empty() && !self.eng.prefill_can_interleave() {
+            return Ok(());
+        }
+        let idle = self.pf.is_empty() && self.lanes.iter().all(Option::is_none) && !self.mr.as_ref().is_some_and(|m| m.busy());
+        let Some(eyes) = self.eyes.as_mut() else { anyhow::bail!("a request waits for a vision tower that does not exist") };
+        let (sight, mut tower) = eyes.split(&self.eng);
+        let mut queue: Vec<(RequestId, &mut ReqMedia)> = self.seeing.iter_mut().filter_map(|r| Some((r.id, &mut **r.media.as_mut()?))).collect();
+        match sight.advance(&mut queue, &mut tower, idle)? {
+            Seen::Going => {}
+            Seen::Failed(id, why) => {
+                if let Some(i) = self.seeing.iter().position(|r| r.id == id) {
+                    self.unsee(i).fail(why);
+                }
+            }
+            Seen::NoRoom => {
+                let reading = self.waiting.iter().chain(self.pf.iter().map(|p| &p.req)).any(Req::holds_rows);
+                let holds: Vec<bool> = self.seeing.iter().map(Req::holds_rows).collect();
+                if let Some(i) = gives_way(reading, &holds) {
+                    let _ = self.unsee(i).tx.send(EngineEvent::Unavailable("the server has no room for this request's pictures now; retry".into()));
+                }
+            }
+        }
+        while let Some(i) = self.seeing.iter().position(|r| r.media.as_ref().is_none_or(|m| m.ready())) {
+            let r = self.seeing.remove(i).unwrap();
+            dbg_line!("req {} has its pictures", r.id);
+            self.waiting.push_back(r);
+        }
+        Ok(())
     }
 
     /// Returns a lane's resources to the scheduler: `finished` caches its prompt
@@ -1228,7 +1444,7 @@ impl Worker {
         }
         (1..self.waiting.len()).find(|&j| {
             let r = &self.waiting[j];
-            !r.prompt.is_empty() && r.prompt.len() < usable && !waits_for_pending(&r.prompt, &self.pending) && self.sched.fits_now(r.prompt.len(), r.params.max_tokens as usize)
+            !r.prompt.is_empty() && r.prompt.len() < usable && !waits_for_pending(r.key(), &self.pending) && self.sched.fits_now(r.prompt.len(), r.params.max_tokens as usize)
         })
     }
 
@@ -1324,7 +1540,7 @@ impl Worker {
             if req.prompt.is_empty() || req.prompt.len() >= usable {
                 let req = self.waiting.remove(idx).unwrap();
                 idx = 0;
-                req.fail(format!("prompt of {} tokens: the engine takes 1 to {} tokens", req.prompt.len(), usable - 1));
+                req.fail(too_long(req.prompt.len(), usable));
                 continue;
             }
             // A further prompt joins only if all of it fits in the pass (a prefix hit
@@ -1337,7 +1553,7 @@ impl Worker {
             // pool dry mid-decode (lanes would end short with finish_reason length);
             // one that does not fit waits (NoPages) below.
             // A follow-up of a turn whose insert check is still running waits for it (poll_inserts, next loop).
-            if waits_for_pending(&req.prompt, &self.pending) {
+            if waits_for_pending(req.key(), &self.pending) {
                 dbg_line!("admit req {}: waits for a pending insert check", req.id);
                 self.note_skip("pending insert", rows);
                 // The answer changes the mark, and so opens the gate.
@@ -1345,13 +1561,20 @@ impl Worker {
                 self.gate.refused(mark, now, None);
                 break;
             }
+            // The positions of a prompt before it are still on their way to the GPU.
+            if let Some(m) = &req.media
+                && !self.eng.media_room(m.end())
+            {
+                self.note_skip("picture positions", rows);
+                break;
+            }
             let busy = self.pages_in_use();
-            let mut admitted = self.sched.admit_reserving(req.id, &req.prompt, req.params.max_tokens as usize);
+            let mut admitted = self.sched.admit_reserving(req.id, req.key(), req.params.max_tokens as usize);
             // A cached-completion hit needs one page more than a cold admission (its tail page is pinned while a
             // fresh page takes the copy): on an idle engine nothing will free a page, so retry cold once.
             if retry_cold(busy, matches!(admitted, Err(AdmitError::NoPages))) {
                 dbg_line!("admit req {}: no pages with the prefix cache, retrying cold", req.id);
-                admitted = self.sched.admit_reserving_cold(req.id, &req.prompt, req.params.max_tokens as usize);
+                admitted = self.sched.admit_reserving_cold(req.id, req.key(), req.params.max_tokens as usize);
             }
             let adm = match admitted {
                 Ok(a) => a,
@@ -1408,6 +1631,8 @@ impl Worker {
             let eng = &mut self.eng;
             eng.lane = lane;
             eng.reset()?;
+            // For a prompt without pictures too: the lane may still have the last prompt's.
+            eng.set_lane_media(lane, req.media.as_ref().map(|m| m.lane()))?;
             dbg_line!("lane {lane} pages {:?}", &adm.pages[..adm.pages.len().min(8)]);
             eng.set_page_row(lane, 0, &adm.pages)?;
             let mut from = 0;
@@ -1559,7 +1784,10 @@ impl Worker {
     }
 
     /// A prompt is prefilled: its lane starts decoding.
-    fn start_lane(&mut self, p: Prefilling) -> anyhow::Result<()> {
+    fn start_lane(&mut self, mut p: Prefilling) -> anyhow::Result<()> {
+        if let Some(m) = p.req.media.as_mut() {
+            m.release();
+        }
         if self.prompt_snap && !p.restored_to_end && self.mr.is_some() {
             self.cache_prompt_end(p.lane, p.req.id)?;
         }
@@ -1653,6 +1881,7 @@ impl Worker {
             if self.quantum.as_ref().is_none_or(|q| q.left == 0)
                 && self.eng.prefill_can_interleave()
                 && (called_away(&self.inbox, &mut self.early, busy && self.cfg.queue.timeout.is_none(), client_gone(&self.pf, &self.counts.cancels.lock().unwrap()))
+                    || front_expired(&self.seeing)
                     || front_expired(&self.waiting))
             {
                 return Ok(());
@@ -1714,6 +1943,8 @@ impl Worker {
                 // poll below still serves their PLE rows, so the launch queue drains).
                 return Ok(());
             }
+            // A long prompt stays in this loop for minutes.
+            self.beat()?;
             // Poll before every launch burst: queued rounds need the host for their PLE
             // rows, and a burst into a full launch queue would block it.
             if let Some(mr) = self.mr.as_mut() {
@@ -1923,8 +2154,8 @@ impl Worker {
     /// A device error with no lane to blame (`bits`, [`check_rounds`]): the rounds' output cannot be trusted,
     /// and neither can the lanes' device state. Fails every request that holds a lane or an open pass with one
     /// clear error, quiesces the rounds, re-zeroes the device's error words, frees every lane, clears the prefix
-    /// cache (whose entries were written by rounds that may have been wrong) and goes on serving. Requests still
-    /// waiting for a lane have touched no device state, and stay queued. /health says degraded afterwards.
+    /// cache (whose entries were written by rounds that may have been wrong) and the encoder rows of all pictures, and
+    /// goes on serving. Requests without pictures that still wait for a lane have touched no device state, and stay queued. /health says degraded afterwards.
     ///
     /// An `Err` means the reset itself failed on a CUDA call: the caller does not serve on (the process exits,
     /// [`crate::EXIT_WORKER_RESET_FAILED`]); there is no in-process CUDA re-initialisation.
@@ -1944,11 +2175,20 @@ impl Worker {
             .filter(|r| !matches!(r.kind, Kind::Round { stopping: Some(_) }))
             .map(|r| r.req.id)
             .chain(self.pf.iter().filter(|p| !p.cancelled).map(|p| p.req.id))
+            .chain(self.seeing.iter().map(|r| r.id))
+            .chain(self.waiting.iter().filter(|r| r.media.is_some()).map(|r| r.id))
             .collect();
         eprintln!("dgx-engine: {reason}; failing requests {hit:?} and resetting the worker");
         fail_running(&self.lanes, &msg);
         for p in self.pf.iter().filter(|p| !p.cancelled) {
             p.req.fail(msg.clone());
+        }
+        // The rows of pictures were written on the same device: a request that waits with them ends too.
+        let (media, text) = std::mem::take(&mut self.waiting).into_iter().partition(|r: &Req| r.media.is_some());
+        self.waiting = text;
+        let media: VecDeque<Req> = media;
+        for r in media.into_iter().chain(std::mem::take(&mut self.seeing)) {
+            r.fail(msg.clone());
         }
         if let Err(e) = self.reset_device() {
             return Err(anyhow::Error::new(ResetFailed(format!("{e:#}"))));
@@ -2040,6 +2280,10 @@ impl Worker {
             q.reset();
         }
         self.first_round_until = None;
+        if let Some(eyes) = self.eyes.as_mut() {
+            let (sight, mut tower) = eyes.split(&self.eng);
+            sight.reset(&mut tower);
+        }
         Ok(())
     }
 
@@ -2121,7 +2365,9 @@ impl Worker {
         if !due {
             self.first_round_until = None;
         }
-        mr.pump_max(&mut self.eng, rounds_to_queue(decoding, !self.pf.is_empty(), admitting, due))?;
+        // One while the vision tower works, so that its steps come between the rounds.
+        let most = if self.seeing.is_empty() { rounds_to_queue(decoding, !self.pf.is_empty(), admitting, due) } else { 1 };
+        mr.pump_max(&mut self.eng, most)?;
         Ok(())
     }
 
@@ -2133,6 +2379,15 @@ impl Worker {
         // cleared, and the host's copy of the global bit the same error raised.
         let clean = ev.error == 0 && ev.lane_error.is_empty();
         if !ev.lane_error.is_empty() {
+            // The cause can be in a picture's rows: the next request with that picture gets new ones.
+            for &(lane, bits) in &ev.lane_error {
+                if bits & LERR_NONFINITE != 0
+                    && let (Some(Some(r)), Some(eyes)) = (self.lanes.get(lane), self.eyes.as_mut())
+                    && let Some(m) = &r.req.media
+                {
+                    m.ids().for_each(|id| eyes.sight.store.forget(id));
+                }
+            }
             let mr = &mut self.mr;
             fail_lanes(&mut self.lanes, &mut self.sched, &mut self.mb, &mut |l| mr.as_mut().unwrap().stop(l), &self.counts.robust, &ev.lane_error);
             if let Some(mr) = self.mr.as_mut() {
@@ -2302,7 +2557,7 @@ impl Worker {
             self.sched.snaps.release(snap);
             return Err(e.into());
         }
-        let committed: Vec<u32> = prompt.iter().chain(&out[..out.len() - 1]).copied().collect();
+        let committed: Vec<u32> = r.req.key().iter().chain(&out[..out.len() - 1]).copied().collect();
         // The "turn cache: lane N: cached ..." line prints when the cache takes it (commit_insert), after the check.
         self.insert_lane(lane, r.req.id, committed, prompt.len(), Some((snap, replay)));
         Ok(true)
@@ -2312,7 +2567,7 @@ impl Worker {
     /// insert check), else it is released with nothing cached.
     fn finish_lane(&mut self, lane: usize, r: &Running, finished: bool) {
         if finished {
-            self.insert_lane(lane, r.req.id, r.req.prompt.clone(), r.req.prompt.len(), None);
+            self.insert_lane(lane, r.req.id, r.req.key().to_vec(), r.req.prompt.len(), None);
         } else {
             self.release_lane(lane, false);
         }
@@ -2700,6 +2955,10 @@ fn first_mask(r: anyhow::Result<bool>) -> FirstMask {
     }
 }
 
+fn too_long(tokens: usize, usable: usize) -> String {
+    format!("prompt of {tokens} tokens: the engine takes 1 to {} tokens", usable - 1)
+}
+
 /// Whether a decoding lane with `len` known tokens stops for the context (FinishReason::Length): at
 /// the usable context. Its rounds in flight then write at most `2 * seq_rows` positions past `len`,
 /// within the [`crate::context_margin`] below `max_ctx`.
@@ -2801,7 +3060,7 @@ mod lane_error_tests {
             self.sched.start(&mut self.mb, a.lane, LaneParams::default());
             let (tx, rx) = mpsc::unbounded_channel();
             self.rx[a.lane] = Some(rx);
-            let req = Req::new(id, GenerateRequest { prompt, params: SamplingParams::default(), grammar: None }, tx, Arc::new(AtomicUsize::new(0)), self.queue.enter().unwrap());
+            let req = Req::new(id, GenerateRequest { prompt, params: SamplingParams::default(), grammar: None, pictures: Vec::new() }, tx, Arc::new(AtomicUsize::new(0)), self.queue.enter().unwrap());
             let kind = if round { Kind::Round { stopping: None } } else { Kind::Step { last: 1 } };
             self.lanes[a.lane] = Some(Running { req, pos: 300, kind, dstop: true });
             a.lane
@@ -3058,9 +3317,15 @@ mod release_guard_tests {
         let at = SRC.find("    fn fail_everything(").unwrap();
         let body = &SRC[at..at + SRC[at..].find("\n    }\n").unwrap()];
         assert!(body.contains("fail_unread(&self.inbox, msg)"), "fail_everything must fail the unread requests: {body}");
-        let at = SRC.find("    fn reader_failed(").unwrap();
+        let at = SRC.find("    fn fail_and_exit(").unwrap();
         let body = &SRC[at..at + SRC[at..].find("\n    }\n").unwrap()];
-        assert!(body.contains("fail_unread(&self.inbox, &msg)"), "the flush wait must keep failing new arrivals: {body}");
+        assert!(body.contains("fail_unread(&self.inbox, msg);\n            std::thread::sleep"), "the flush wait must keep failing new arrivals: {body}");
+    }
+
+    #[test]
+    fn a_failed_reset_has_its_own_exit_code() {
+        assert_eq!(super::exit_code(&anyhow::Error::new(super::ResetFailed("x".into()))), 70);
+        assert_eq!(super::exit_code(&anyhow::anyhow!("CUDA error 999")), 72);
     }
 
     #[test]
@@ -3073,7 +3338,7 @@ mod release_guard_tests {
     /// pass (admit_gate.rs has the gate's side of it).
     #[test]
     fn a_wait_for_an_insert_check_closes_the_admission_gate() {
-        let from = SRC.find("            if waits_for_pending(&req.prompt, &self.pending) {").expect("admit's branch");
+        let from = SRC.find("            if waits_for_pending(req.key(), &self.pending) {").expect("admit's branch");
         let branch = SRC[from..].split("break;").next().unwrap();
         assert!(branch.contains("self.gate.refused(mark, now, None);"), "{branch}");
     }
@@ -3093,7 +3358,7 @@ mod unread_tests {
         for id in 0..3 {
             let (tx, rx) = mpsc::unbounded_channel();
             evs.push(rx);
-            let req = GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams::default(), grammar: None };
+            let req = GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams::default(), grammar: None, pictures: Vec::new() };
             stx.send(Msg::Submit(id, Box::new(req), tx, Arc::new(AtomicUsize::new(0)), q.enter().unwrap())).unwrap();
         }
         stx.send(Msg::Cancel(1)).unwrap();
@@ -3115,7 +3380,7 @@ mod cancel_in_prefill_tests {
 
     fn submit(id: RequestId) -> (Msg, mpsc::UnboundedReceiver<EngineEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let req = GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams::default(), grammar: None };
+        let req = GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams::default(), grammar: None, pictures: Vec::new() };
         let ticket = WaitQueue::new(QueueLimits::default()).enter().unwrap();
         (Msg::Submit(id, Box::new(req), tx, Arc::new(AtomicUsize::new(0)), ticket), rx)
     }
@@ -3214,7 +3479,7 @@ mod cancel_in_prefill_tests {
     /// A waiting request with the queue timeout `t`.
     fn waits(id: RequestId, t: Option<std::time::Duration>) -> Req {
         let (tx, _) = mpsc::unbounded_channel();
-        let req = GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams::default(), grammar: None };
+        let req = GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams::default(), grammar: None, pictures: Vec::new() };
         let ticket = WaitQueue::new(QueueLimits { timeout: t, ..QueueLimits::default() }).enter().unwrap();
         Req::new(id, req, tx, Arc::new(AtomicUsize::new(0)), ticket)
     }

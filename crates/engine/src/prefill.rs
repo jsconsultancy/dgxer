@@ -197,6 +197,30 @@ const QSA_IK_OFF: usize = QSA_PROJ - 128;
 /// Shared expert intermediate size.
 const SHARED_INTER: usize = dgx_shapes::SHARED_INTER;
 
+/// Bytes [`Engine::prefill_reserve`] allocates on the device for passes of up to `cap` rows, without the routed
+/// experts' buffers ([`moepf::buffer_bytes`]) and without the weights' transposed scales, which follow the pack.
+/// `bf16`: the pack's dense format. `prefill_buffers` does not call this; a test in working.rs fails when its
+/// allocations change.
+pub(crate) fn pass_bytes(cap: usize, max_ctx: usize, ix_fp8: bool, bf16: bool) -> u64 {
+    let vis_max = max_ctx / 4 + 1;
+    let (score_stride, mask_words) = (vis_max.div_ceil(64) * 64, vis_max.div_ceil(32));
+    let ix_elem = if ix_fp8 { 1 } else { 2 };
+    // Elements a row, by their size. One byte: the FP8 activations, the index keys (four heads of 128) and the
+    // n-gram rows.
+    let ones = XW + dense::HC_RANK + 4 * 128 * ix_elem + crate::PLE_TOKEN_BYTES;
+    let twos = XW + HID + 2 * dgx_shapes::HC + GDN_PROJ + CORE + dgx_shapes::NQ * dgx_shapes::HEAD_DIM // the layer's rows
+        + SHARED_INTER + 2 * HID // the shared expert
+        + dense::HC_RANK + HID // the dense scratch
+        + XW + HID + XW + XW // the n-gram layer
+        + if bf16 { XW } else { 0 };
+    // Four bytes: the token id, the selection mask, the RMS values and the n-gram sequence words.
+    let fours = 1 + mask_words + dgx_shapes::HC + 1;
+    let rows = cap * (ones + 2 * twos + 4 * fours);
+    let scores = 4 * cap.min(SCORE_ROWS) * score_stride;
+    let scales = 4 * (pfk::sx_floats(cap, XW) + pfk::sx_floats(cap, dense::HC_RANK));
+    (rows + scores + scales) as u64
+}
+
 pub(crate) struct Prefill {
     cap: usize,
     /// Rows of the last finished pass (pf.x holds their final X), and its
@@ -1013,6 +1037,9 @@ impl Engine {
         unsafe {
             let (tp, emb) = (pf.tokens.device_ptr(), self.w("embed"));
             self.stream.launch(&self.k.embed, &self.pf_cfg((n as u32, dgx_shapes::HC as u32, 1), (HID / 8) as u32, 0), &mut args![tp, emb, xp, ldx])?;
+            for s in list {
+                self.embed_media(s.lane, s.pos0, s.n, xp + (s.row0 * XW * 2) as u64)?;
+            }
         }
         Ok(())
     }
@@ -1485,12 +1512,20 @@ impl Engine {
         let (qo, iqo) = (ptr16(&pf.q, sq.row0 * dgx_shapes::NQ * dgx_shapes::HEAD_DIM), pf.iq.device_ptr() + sq.row0 as u64 * iq_row);
         unsafe {
             Prof::mark(prof, self, "qsa prep")?;
-            self.stream.launch(&self.k.qsa_prep, &self.pf_cfg((1 + n as u32, 1, 1), 256, 0), &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring])?;
+            let cfg = self.pf_cfg((1 + n as u32, 1, 1), 256, 0);
+            match self.rope_entries() {
+                None => self.stream.launch(&self.k.qsa_prep, &cfg, &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring])?,
+                Some(e) => {
+                    let e = e + (sq.lane * 16) as u64;
+                    self.stream.launch(&self.k.qsa_prep, &cfg, &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring, e])?
+                }
+            }
             if snaps > 0 {
-                // The ring at each boundary: raw indexer keys of the 16 rows before it.
+                // The ring at each boundary: raw indexer keys of the 16 rows before it, in the ring's slots. A
+                // boundary ends a compressed group, so the round after it reads none of them.
                 let nq = self.qsa_index.iter().flatten().count();
                 let dst = ptr16(&self.st.snap_ring, qi * RING);
-                self.snap_rows(pf, snaps, pos0, sq.slots(pf), proj, QSA_PROJ, QSA_IK_OFF, 128, 16, 16, dst, nq * RING)?;
+                self.snap_rows(pf, snaps, pos0, sq.slots(pf), proj, QSA_PROJ, QSA_IK_OFF, 128, 16, dgx_kernels::QSA_RING_ROWS, dst, nq * RING)?;
             }
         }
         Ok(())

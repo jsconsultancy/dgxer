@@ -227,6 +227,9 @@ pub const QSA_TOPK_SCRATCH_PER_ROW: usize = 4096 + 2 * 8 + 1 + 8192;
 /// rows x (HEAD_DIM / 2 + 2) (qsa.cu PART_ROW). Qwen3.8: 2 x 24 x 108 x 130.
 pub const QSA_ATTEND_PART_PER_SEQ: usize =
     dgx_shapes::NKV * 24 * (QSA_ATTEND_ROWS * dgx_shapes::GROUP) * (dgx_shapes::HEAD_DIM / 2 + 2);
+/// Positions whose raw indexer keys the `qsa_prep_*` ring holds per lane: position p in slot p % this (qsa::RING). More than
+/// a round's most rows and the open group before it, so a rejected row overwrites no key that is still needed.
+pub const QSA_RING_ROWS: usize = 64;
 /// Verify rows of one sequence that `qsa_attend_*` serves in one piece (qsa::ATT_ROWS).
 pub const QSA_ATTEND_ROWS: usize = 9;
 /// Query rows per kv head of `qsa_attend_*` (qsa.cu QROWS = ATT_ROWS x GROUP): the merge grid's x.
@@ -571,6 +574,16 @@ pub mod names {
     pub const QSA_PREP_KV8_IX16: &CStr = c"qsa_prep_kv8_ix16";
     pub const QSA_PREP_KV16_IX8: &CStr = c"qsa_prep_kv16_ix8";
     pub const QSA_PREP_KV16_IX16: &CStr = c"qsa_prep_kv16_ix16";
+    /// `qsa_prep_mm_*`: the `qsa_prep_*` parameters, then `const int4* lanes`, one entry per sequence: {address of the
+    /// ready rotary rows (low word, high word), slots they cover, delta}. For prompts with pictures; an entry of zeros
+    /// gives the rows of `qsa_prep_*`.
+    pub const QSA_PREP_MM_KV8_IX8: &CStr = c"qsa_prep_mm_kv8_ix8";
+    pub const QSA_PREP_MM_KV8_IX16: &CStr = c"qsa_prep_mm_kv8_ix16";
+    pub const QSA_PREP_MM_KV16_IX8: &CStr = c"qsa_prep_mm_kv16_ix8";
+    pub const QSA_PREP_MM_KV16_IX16: &CStr = c"qsa_prep_mm_kv16_ix16";
+    /// `fwd_embed_media(const bf16* src /*[n][HIDDEN]*/, bf16* X /*[n][ldX]*/, int ldX)`; grid (n, HC) x HIDDEN / 8
+    /// (kernels/media.cu). A picture's rows over the token embeddings, after `fwd_embed`.
+    pub const FWD_EMBED_MEDIA: &CStr = c"fwd_embed_media";
     /// `qsa_select_score_*(const IX* iq, const int4* seqs, int n_seq, const int* table, int table_width,
     /// const IX* ck, float* scores /*[rows][score_stride]*/, int score_stride)`; any grid (multiple of 48) x 256,
     /// [`QSA_SELECT_SCORE_IX8_SMEM`](super::QSA_SELECT_SCORE_IX8_SMEM) / `_IX16_SMEM` bytes of dynamic shared memory.
@@ -635,10 +648,28 @@ pub mod names {
     /// `(src, ld, col0, width, pos0, snap_every, snap_slot, rows, ring_mod, dst, dst_stride)`,
     /// grid (boundaries, rows) x 128.
     pub const FWD_SNAP_ROWS: &CStr = c"fwd_snap_rows";
+
+    // The vision tower (kernels/vision.cu); shapes and grids in [`crate::vision`].
+    /// `vit_pos(const bf16* table, const u32* ids, int rows, f32 h_scale, f32 w_scale, bf16* out)`;
+    /// grid [`elem_grid`](crate::vision::elem_grid)`(rows x 1152)` x 256. ids[m] = row | column << 16.
+    pub const VIT_POS: &CStr = c"vit_pos";
+    /// [`VIT_POS`] with each partial sum rounded to BF16; the same arguments and grid.
+    pub const VIT_POS_STEPS: &CStr = c"vit_pos_steps";
+    /// `vit_norm(const bf16* x, const bf16* w, const bf16* b, int rows, bf16* y)`; grid ceil(rows / 8) x 256.
+    pub const VIT_NORM: &CStr = c"vit_norm";
+    /// `vit_rope(bf16* qkv, const u32* ids, const bf16* table, int max_pos, int rows)`; grid
+    /// [`elem_grid`](crate::vision::elem_grid)`(rows x 1152)` x 256.
+    pub const VIT_ROPE: &CStr = c"vit_rope";
+    /// `vit_attend(const bf16* qkv, int seg0, int n, int q0, int q1, bf16* out)`; grid (ceil((q1 - q0) / 64), 16) x 128.
+    pub const VIT_ATTEND: &CStr = c"vit_attend";
+    /// `vit_gemm(const bf16* x, const bf16* w, const bf16* bias, const bf16* res, bf16* y, int M, int K, int N,
+    /// int mode)`; grid (ceil(M / 128), ceil(N / 64)) x 256; K % 8 == 0.
+    pub const VIT_GEMM: &CStr = c"vit_gemm";
 }
 
 pub mod dense;
 pub mod prefill;
+pub mod vision;
 
 /// The bf16 dense mode's dispatch log: the first call with each `kernel` prints
 /// `bf16 dispatch reached: {kernel}` to stderr. A smoke run then shows that every BF16 kernel it expects was

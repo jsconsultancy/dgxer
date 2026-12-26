@@ -40,13 +40,20 @@ These are errors, so a typo cannot pass silently:
 `env DGX_...` or `cli --flag`), then exits. It needs no checkpoint and loads nothing. Each output line is also
 a config file line. Unset settings and the API key are printed as comment lines.
 
+`--check-memory` reads the settings, the packed weights' header and the checkpoint's headers, then exits without
+loading anything. It refuses a checkpoint of another model as a start does. With `vision` on it prints `memory_needed_bytes = N`: the start refuses when less than N bytes of
+memory are available. `memory_part_* = ` lines give that number by part, and
+`memory_pool_pages`, `memory_context_pages` and `memory_page_tokens` the pool's size. When less is available now, it also prints what the refusal would say, one `memory_refusal = ` line
+each: the sum, then the ways to get room, with the largest `kv_tokens` that fits at the other settings. With `vision` off
+it prints nothing. `dgxer doctor` uses it.
+
 At startup the server prints one line before any other:
 
 ```text
-dgx-serve-cuda: config: 98 settings, M non-default: name=value ...
+dgx-serve-cuda: config: 99 settings, M non-default: name=value ...
 ```
 
-With no changes the line reads `config: 98 settings, 0 non-default`. The API key is shown as `<set>`. Every
+With no changes the line reads `config: 99 settings, 0 non-default`. The API key is shown as `<set>`. Every
 other startup line is unchanged at defaults, so scripts that match them keep working: the round
 config line, the prefill mode line, kv reservation, prompt-end snapshots and the http line. Since v1.7 a `kv renewal`
 line follows kv reservation: it names the renewal chunk and the 60 s backfill window (see `reserve_max_new`); a request
@@ -103,6 +110,14 @@ These rules have no setting. They apply to both models.
     the budget. That request is not masked and keeps speculative decoding.
   - A constrained request, a forced tool call among them, is a masked lane in any case. Its thinking stops at the smaller of the budget and the
     512-token reserve rule above.
+
+### Host names
+
+A server without an API key answers a request only when its `Host` names the server: an IP address, `localhost`, the
+machine's own host name, or that name with `.local`. `allowed_hosts` adds further names, for example the name that a
+reverse proxy or a private network gives the machine: `--allowed-hosts spark.example,models.example`. Any other name gets
+HTTP 403, and the message names the setting. This keeps a web page in a browser on the same network from using the server
+under a name of its own. A server with an API key does not check the name.
 
 ### Stream budget
 
@@ -232,6 +247,7 @@ Columns:
 | `max_model_len` | `--max-model-len`, `--max-ctx` | `262144` | binary | new | The server's max_model_len and the engine's context per lane. At most the build's kernel ceiling (MAX_CTX in kernels/shapes.def): 262,144 for Qwen3.8; 1,048,576 for Qwen4 since v1.7, 262,144 before. A Qwen4 build holds two sets of kernels: up to 262,144 the server loads those of the shorter context, above it those of the longer one. The start log (`kernels: qwen4 up to 262144 tokens`), `/health`'s `x-dgxer-kernels` header and `dgxer status` name the loaded set. Since v1.4 a larger value stops the server at start with a message naming the limit; before, a release build accepted it. | dgx-serve-cuda.rs |
 | `api_key` | `--api-key` | (unset) | binary | new | API key that every route but /health requires. Unset: no key. Redacted in all output. Prefer `api_key_file`. An empty key that is given is refused, as before. | dgx-serve-cuda.rs |
 | `api_key_file` | `--api-key-file` | (unset) | binary | new | File that holds the API key (trimmed). Wins over `api_key`. | dgx-serve-cuda.rs |
+| `allowed_hosts` | `--allowed-hosts` | (unset) | binary | new | Without an API key: further host names, separated by commas, under which clients may reach the server. IP addresses, `localhost`, the machine's own name and its `.local` name always work. Any other name gets HTTP 403. With a key the server does not check the name. See "Host names" above. | dgx-serve-cuda.rs (main); crates/server/src/auth.rs (HostNames::new) |
 | `max_body_bytes` | `--max-body-bytes` | `67108864` | env | existing | Request body limit for every route, in bytes (64 MiB). | crates/server/src/api.rs |
 | `retry_after_s` | `--retry-after-s` | `5` | env | new | Retry-After seconds on a 429 (queue full) or a 503 (queue timeout). | crates/server/src/api.rs |
 | `sse_ping_s` | `--sse-ping-s` | `10` | env | new | Seconds between keep-alive events on a stream: Anthropic ping events on `/v1/messages`; SSE comments (`:` lines, which clients skip) on `/v1/responses`, `/v1/chat/completions` and `/v1/completions` after that long without an event, so a long prefill before the first token does not trip a client's idle timeout. `/v1/chat/completions` and `/v1/completions` also send one comment as soon as the stream opens, after the request is validated and tokenized (README: When a stream starts). | crates/server/src/api.rs |
@@ -243,9 +259,9 @@ Columns:
 
 | Name | Flags | Default | Used by | Variable | Meaning | Read at |
 |---|---|---|---|---|---|---|
-| `vision` | `--vision`, `--no-vision` | `false` | binary | new | Accept images (data: URIs) on the chat, Anthropic and Responses routes. | dgx-serve-cuda.rs |
-| `vision_max_image_pixels` | `--vision-max-image-pixels` | `4194304` | binary | new | Largest image accepted, in pixels as sent. At least `vision_min_pixels`. | dgx-serve-cuda.rs |
-| `vision_max_media_tokens` | `--vision-max-media-tokens` | `16384` | binary | new | Most image tokens one request may carry. | dgx-serve-cuda.rs |
+| `vision` | `--vision`, `--no-vision` | `false` | binary | new | Accept images (data: URIs) on the chat, Anthropic and Responses routes. With it on, the check at the server's start also counts the key-value pool (`kv_tokens`), the snapshots, the vision tower, the prompt pass buffers (`pass_rows`), the lanes' state, the n-gram row cache (`ple_cache_bytes`), 4 GiB for the GPU context and the process, and the host memory of pictures. | dgx-serve-cuda.rs |
+| `vision_max_image_pixels` | `--vision-max-image-pixels` | `16777216` | binary | new | Largest image the model sees, in pixels. A larger one is made smaller. At least `vision_min_pixels`. A larger limit also raises the host memory kept for decoding pictures: 4469 MiB at the default, 9083 MiB with no limit in effect. The vision tower's buffers grow with the limit without such an end. The check at the server's start counts both and refuses what does not fit. The setting has no maximum. The vision tower takes at most 8192 patches of 16 pixels on a picture's side: a picture whose resized form is longer gets HTTP 400, which the default limit never causes at the default `vision_max_aspect`. | dgx-serve-cuda.rs |
+| `vision_max_decoded_bytes` | `--vision-max-decoded-bytes` | `4294967296` | binary | new | Most bytes of pixels that one request's images may take together, at 3 bytes a pixel (4 GiB). Over it, HTTP 400. The number of image tokens has no limit but the context. | dgx-serve-cuda.rs |
 | `vision_min_pixels` | `--vision-min-pixels` | `65536` | env | new | Smallest resized image in pixels (the preprocessor's min_pixels). Smaller images are scaled up. | crates/server/src/vision.rs |
 | `vision_max_aspect` | `--vision-max-aspect` | `200.0` | env | new | Largest accepted ratio of an image's long side to its short side. | crates/server/src/vision.rs |
 

@@ -16,6 +16,10 @@ use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_moe::prefill::{Fp8LayerRef, Prefill, PrefillKernels, mtp_experts_from_checkpoint};
 use dgx_moe::{HIDDEN, NUM_EXPERTS, TOP_K};
 
+/// Qwen4's draft experts are fused BF16 tensors, packed as the draft head's own tests pack them.
+#[path = "../../spec/tests/common/mod.rs"]
+mod draft_experts;
+
 struct Fixture {
     rows: usize,
     /// Rows route among experts 0..n_exp only (0: all, the real routing).
@@ -100,7 +104,11 @@ fn check(f: Fixture) {
     for (i, &e) in used.iter().enumerate() {
         slot[e] = i as i32;
     }
-    let (router, experts) = mtp_experts_from_checkpoint(&ctx, &stream, &module, &index, &used).unwrap();
+    let separate: &[usize] = if dgx_shapes::IS_QWEN4 { &[] } else { &used };
+    let (router, mut experts) = mtp_experts_from_checkpoint(&ctx, &stream, &module, &index, separate).unwrap();
+    if dgx_shapes::IS_QWEN4 {
+        experts = draft_experts::pack(&ctx, &module, &stream, &index, &used);
+    }
     let layer = Fp8LayerRef { router: router.device_ptr(), experts: experts.device_ptr(), rowscales: 0 };
     let pf = Prefill::new_fp8(&ctx, f.rows).unwrap();
     let remapped: Vec<i32> = f.ids.iter().map(|&e| slot[e as usize]).collect();

@@ -23,6 +23,8 @@ serde_json.workspace = true
 # Test builds only (engine poison test): Engine::debug_poison_lane. Release builds never enable it; the release
 # gate checks the server binary holds no "DGX_DEBUG_POISON_LANE" string.
 debug-poison = []
+# Checks only (vision_check): VisionTower::set_wrong_positions, the control of `--exact`. The server does not enable it.
+vision-control = []
 
 # Diagnosis: what the sampler sees when a lane's state holds NaN. Needs Engine::debug_poison_lane.
 [[bin]]

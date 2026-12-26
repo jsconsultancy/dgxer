@@ -17,6 +17,20 @@ fn repo() -> PathBuf {
     std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap()
 }
 
+/// Recipes of the fake releases: the name before v1.11, and the name since.
+const RECIPES: [(&str, &str); 3] = [("qwen4", "qwen4-nvfp4"), ("qwen38", "qwen38-fp4local"), ("qwen4-bf16", "qwen4-bf16")];
+
+/// This tree's recipe file `new` as a release before v1.11 had it: the old names in `name` and `extends`.
+fn before_v1_11(new: &str) -> String {
+    let mut t = std::fs::read_to_string(repo().join(format!("recipes/{new}.toml"))).unwrap();
+    for (old, new) in RECIPES {
+        for key in ["name", "extends"] {
+            t = t.replace(&format!("\n{key} = \"{new}\"\n"), &format!("\n{key} = \"{old}\"\n"));
+        }
+    }
+    t
+}
+
 fn sh(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();
     Command::new("chmod").arg("+x").arg(path).status().unwrap();
@@ -37,8 +51,8 @@ impl Fake {
         std::fs::create_dir_all(v14.join("qwen4/bin")).unwrap();
         std::fs::write(v14.join("qwen4/COMPLETE"), "v1.4 x\n").unwrap();
         std::fs::create_dir_all(v14.join("src/recipes")).unwrap();
-        for r in ["qwen4", "qwen38", "qwen4-bf16"] {
-            std::fs::copy(repo().join(format!("recipes/{r}.toml")), v14.join(format!("src/recipes/{r}.toml"))).unwrap();
+        for (old, new) in RECIPES {
+            std::fs::write(v14.join(format!("src/recipes/{old}.toml")), before_v1_11(new)).unwrap();
         }
         std::os::unix::fs::symlink("versions/v1.4", share.join("current")).unwrap();
         for sub in ["bin", "state", "config", "fakebin", "home"] {
@@ -150,8 +164,8 @@ fn update_runs_the_published_installer_and_lists_the_changed_recipes() {
     assert!(calls.contains(&format!("published-installer --version v1.5 --prefix {} --model qwen4 --yes\n", f.p())), "{calls}");
     assert!(calls.contains("git -C ") && calls.contains(" fetch -q --depth 2 https://example.invalid/dgxer.git refs/heads/main"), "{calls}");
     assert!(out.contains("dgxer v1.4 -> v1.5"), "{out}");
-    assert!(out.contains("  qwen4: prepare\n"), "{out}");
-    assert!(!out.contains("qwen38:"), "{out}");
+    assert!(out.contains("  qwen4-nvfp4: prepare\n"), "{out}");
+    assert!(!out.contains("qwen38"), "{out}");
     // The scratch directory the installer was fetched into is gone.
     let left: Vec<_> = std::fs::read_dir(f.prefix.join("share/dgxer")).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(".update-")).collect();
     assert!(left.is_empty());
@@ -383,21 +397,48 @@ fn container_servers_refuse_restart_and_an_unanswered_one_refuses_update() {
     assert!(!f.calls().contains("installer"), "{}", f.calls());
 }
 
+/// A renamed recipe is one recipe in both trees, in either direction: neither new nor gone.
 #[test]
 fn the_new_release_compares_the_recipes_of_two_trees() {
     let f = Fake::new("compare");
     let old = f.prefix.join("share/dgxer/versions/v1.4/src");
     let new = f.d.join("new-src");
     std::fs::create_dir_all(new.join("recipes")).unwrap();
-    for r in ["qwen4", "qwen38"] {
-        std::fs::copy(old.join(format!("recipes/{r}.toml")), new.join(format!("recipes/{r}.toml"))).unwrap();
+    for r in ["qwen4-nvfp4", "qwen38-fp4local"] {
+        std::fs::copy(repo().join(format!("recipes/{r}.toml")), new.join(format!("recipes/{r}.toml"))).unwrap();
     }
-    let q38 = std::fs::read_to_string(new.join("recipes/qwen38.toml")).unwrap();
+    let q38 = std::fs::read_to_string(new.join("recipes/qwen38-fp4local.toml")).unwrap();
     let changed = q38.replace("kernels_gencode = \"sm_121a\"", "kernels_gencode = \"sm_121\"");
-    assert_ne!(q38, changed, "qwen38.toml has no kernels_gencode line to change");
-    std::fs::write(new.join("recipes/qwen38.toml"), changed).unwrap();
-    let o = f.dgxer(&["update", "--compare", &old.display().to_string(), &new.display().to_string()]);
-    let (out, err) = text(&o);
-    assert!(o.status.success(), "{err}");
-    assert_eq!(out, "qwen38: build\nqwen4-bf16: gone in this release\n");
+    assert_ne!(q38, changed, "qwen38-fp4local.toml has no kernels_gencode line to change");
+    std::fs::write(new.join("recipes/qwen38-fp4local.toml"), changed).unwrap();
+    let compare = |a: &Path, b: &Path| {
+        let o = f.dgxer(&["update", "--compare", &a.display().to_string(), &b.display().to_string()]);
+        let (out, err) = text(&o);
+        assert!(o.status.success(), "{err}");
+        out
+    };
+    assert_eq!(compare(&old, &new), "qwen38-fp4local: build\nqwen4-bf16: gone in this release\n");
+    assert_eq!(compare(&new, &old), "qwen38-fp4local: build\nqwen4-bf16: new in this release\n");
+}
+
+/// Before a change to a release that does not know the new names, update names the user's files that extend one. It stops
+/// nothing: the installer runs as ever.
+#[test]
+fn update_names_the_files_that_an_older_release_cannot_read() {
+    let f = Fake::new("oldnames");
+    let own = f.d.join("config/dgxer/recipes");
+    std::fs::create_dir_all(&own).unwrap();
+    let file = |name: &str, base: &str| std::fs::write(own.join(format!("{name}.toml")), format!("[recipe]\nname = \"{name}\"\nextends = \"{base}\"\n")).unwrap();
+    file("with-the-old", "qwen4");
+    let run = || {
+        let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--dry-run"]);
+        assert!(o.status.success(), "{:?}", text(&o));
+        assert!(f.calls().contains("published-installer --version v1.5"), "{}", f.calls());
+        text(&o).0.lines().filter(|l| l.starts_with("note: ")).map(String::from).collect::<Vec<_>>()
+    };
+    assert!(run().is_empty());
+    file("with-the-new", "qwen4-nvfp4");
+    let notes = run();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("with-the-new.toml extends qwen4-nvfp4, which v1.5 does not know: write extends = \"qwen4\" there"), "{notes:?}");
 }

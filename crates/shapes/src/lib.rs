@@ -4,6 +4,10 @@
 
 include!(concat!(env!("OUT_DIR"), "/shapes.rs"));
 
+/// Longest side of a picture, in patches, that the vision tower takes: the rows of its rope table. The tower's kernels
+/// and the server, which refuses a longer picture when its request arrives, both take it from here.
+pub const VISION_MAX_GRID: usize = 8192;
+
 /// Query heads per KV head (GQA group).
 pub const GROUP: usize = NQ / NKV;
 /// GDN value heads per key head.

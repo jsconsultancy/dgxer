@@ -6,6 +6,8 @@
 //! generation_config.json (found as dgx_model::default_checkpoint_dir does);
 //! without them each test returns early with a note.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -73,7 +75,7 @@ fn fixture(reply: &str, api_key: Option<&str>) -> Option<Fixture> {
     let mode = MockMode::Script(Arc::new(move |_p: &[u32]| ids.clone()));
     let inner = dgx_server::mock_engine(&tok, mode, Duration::ZERO).unwrap();
     let engine = Arc::new(Capture { inner, last: Mutex::new(None) });
-    let state = dgx_server::app_state(&d, engine.clone(), "qwen3.8-flash-next", 262_144).unwrap();
+    let state = common::app_state_thinking_off(&d, engine.clone(), "qwen3.8-flash-next", 262_144).unwrap();
     let app = dgx_server::auth::protect(dgx_server::api::router(state), api_key.map(str::to_string));
     Some(Fixture { app, engine })
 }

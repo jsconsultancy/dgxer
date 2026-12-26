@@ -8,6 +8,8 @@
 //! dgx_model::default_checkpoint_dir does, or `$DGX_CHECKPOINT`); without
 //! them each test returns early with a note.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -81,6 +83,11 @@ async fn chat(f: &Fixture, messages: Value) -> (StatusCode, Value) {
     post(&f.app, "/v1/chat/completions", json!({"model": "m", "max_tokens": 5, "messages": messages})).await
 }
 
+/// The checkpoint is Qwen4's ([`common::qwen4`]).
+fn qwen4() -> bool {
+    common::qwen4(&ckpt().expect("a fixture was made"))
+}
+
 fn image_url() -> Value {
     json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}})
 }
@@ -117,24 +124,48 @@ async fn an_image_in_a_tool_message_becomes_the_note() {
         {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "saved"}, image_url()]}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
-    assert!(p.contains(&format!("<tool_response>\nsaved\n\n{IMAGE_NOTE}\n</tool_response>")), "{p}");
+    let result = if qwen4() {
+        format!("<|im_start|>tool\nsaved\n\n{IMAGE_NOTE}\n<|im_end|>")
+    } else {
+        format!("<tool_response>\nsaved\n\n{IMAGE_NOTE}\n</tool_response>")
+    };
+    assert!(p.contains(&result), "{p}");
     f.assert_no_media();
 }
 
 #[tokio::test]
-async fn audio_video_file_and_system_images_become_notes() {
+async fn audio_and_video_are_refused_and_files_and_system_images_stay() {
     let Some(f) = fixture() else { return };
-    let (s, r) = chat(&f, json!([
-        {"role": "system", "content": [{"type": "text", "text": "Be terse."}, {"type": "image_url", "image_url": {"url": "https://x/y.png"}}]},
-        {"role": "user", "content": [
-            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
-            {"type": "video_url", "video_url": {"url": "https://x/y.mp4"}},
-            {"type": "file", "file": {"file_data": "AAAA", "filename": "a.pdf"}},
-            {"image_url": {"url": "https://x/z.png"}}]}])).await;
+    for (part, kind) in [
+        (json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}), "audio"),
+        (json!({"type": "video_url", "video_url": {"url": "https://x/y.mp4"}}), "video"),
+    ] {
+        let (s, r) = chat(&f, json!([{"role": "user", "content": [part]}])).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{part}: {r}");
+        assert_eq!(r["error"]["message"], format!("messages.0.content.0: {kind} is not accepted; this server accepts text only"), "{r}");
+    }
+    let system = json!({"role": "system", "content": [{"type": "text", "text": "Be terse."}, {"type": "image_url", "image_url": {"url": "https://x/y.png"}}]});
+    let file = json!({"type": "file", "file": {"file_data": "AAAA", "filename": "a.pdf"}});
+    let picture = json!({"image_url": {"url": "https://x/z.png"}});
+    // Qwen4 makes a note of a picture alone: it refuses files, naming the part.
+    if qwen4() {
+        let (s, r) = chat(&f, json!([system, {"role": "user", "content": [picture]}])).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        let p = f.last_prompt();
+        assert!(p.contains(&format!("<|im_start|>system\nBe terse.\n\n{IMAGE_NOTE}<|im_end|>")), "{p}");
+        assert!(p.contains(&format!("<|im_start|>user\n{IMAGE_NOTE}<|im_end|>")), "{p}");
+        f.assert_no_media();
+        let (s, r) = chat(&f, json!([{"role": "user", "content": [file]}])).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        let m = r["error"]["message"].as_str().unwrap_or_default();
+        assert!(m.starts_with("messages.0.content.0: ") && m.contains("unsupported content part type"), "{r}");
+        return;
+    }
+    let (s, r) = chat(&f, json!([system, {"role": "user", "content": [file, picture]}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
     assert!(p.contains(&format!("<|im_start|>system\nBe terse.\n\n{IMAGE_NOTE}<|im_end|>")), "{p}");
-    let notes = ["audio", "video", "file", "image"].map(|k| format!("[{k} omitted: this server's model reads text only]")).join("\n\n");
+    let notes = ["file", "image"].map(|k| format!("[{k} omitted: this server's model reads text only]")).join("\n\n");
     assert!(p.contains(&format!("<|im_start|>user\n{notes}<|im_end|>")), "{p}");
     f.assert_no_media();
 }
@@ -144,8 +175,15 @@ async fn text_only_part_lists_render_as_before() {
     let Some(f) = fixture() else { return };
     // The template concatenates text parts; an extra `image` key on a text
     // part no longer makes the template treat it as an image.
-    let (s, r) = chat(&f, json!([{"role": "user", "content": [
-        {"type": "text", "text": "Hello, "}, {"text": "world", "image": "ignored"}]}])).await;
+    let mut second = json!({"text": "world", "image": "ignored"});
+    // Qwen4 refuses a part without a type; with one, the extra key changes nothing there either.
+    if qwen4() {
+        let (s, r) = chat(&f, json!([{"role": "user", "content": [{"type": "text", "text": "Hello, "}, second]}])).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+        assert_eq!(r["error"]["message"], "messages.0.content.1: content part has no type", "{r}");
+        second["type"] = json!("text");
+    }
+    let (s, r) = chat(&f, json!([{"role": "user", "content": [{"type": "text", "text": "Hello, "}, second]}])).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
     assert!(p.contains("<|im_start|>user\nHello, world<|im_end|>"), "{p}");
@@ -157,7 +195,9 @@ async fn an_unknown_part_type_is_a_400() {
     let Some(f) = fixture() else { return };
     let (s, r) = chat(&f, json!([{"role": "user", "content": [{"type": "hologram", "data": "x"}]}])).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
-    assert!(r["error"]["message"].as_str().unwrap_or_default().contains("messages.0.content.0: unsupported content part type 'hologram'"), "{r}");
+    // Qwen4 writes the name in double quotation marks.
+    let name = if qwen4() { "\"hologram\"" } else { "'hologram'" };
+    assert!(r["error"]["message"].as_str().unwrap_or_default().contains(&format!("messages.0.content.0: unsupported content part type {name}")), "{r}");
 }
 
 #[tokio::test]

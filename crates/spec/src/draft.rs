@@ -201,6 +201,8 @@ pub struct DraftHead {
     pf_seqs: DeviceBuffer<i32>,
     /// An external MTP KV (use_kv_pool), else the head's own.
     pool: Option<(CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr, usize)>,
+    /// The lanes' rotary entries for prompts with pictures (use_rope_entries), one per sequence.
+    rope_entries: Option<CUdeviceptr>,
 }
 
 /// What the engine's layer-major MTP pass over a prompt needs from
@@ -246,6 +248,14 @@ impl DraftHead {
     /// slot s) and `table` [seqs][tw] (sequence s's pages at row s).
     pub fn use_kv_pool(&mut self, kv: CUdeviceptr, ck: CUdeviceptr, ring: CUdeviceptr, table: CUdeviceptr, tw: usize) {
         self.pool = Some((kv, ck, ring, table, tw));
+    }
+
+    /// Prompts may hold pictures: sequence s takes its rotary rows as entry s of `entries` says, the engine's
+    /// `Engine::rope_entries`. Call it before the first step: a captured step keeps its kernel.
+    pub fn use_rope_entries(&mut self, module: &Arc<Module>, entries: CUdeviceptr) -> Result<()> {
+        self.k.qsa_prep = module.function(names::QSA_PREP_MM_KV16_IX16)?;
+        self.rope_entries = Some(entries);
+        Ok(())
     }
 
     /// (kv, ck, ring, table, table width) of the MTP KV in use.
@@ -362,8 +372,9 @@ impl DraftHead {
             seq_rows: dgx_kernels::QSA_ATTEND_ROWS,
             kv: zeros(ctx, kv_seqs * kv_pages * 2 * PAGE * KV_ROW * 2)?,
             ck: zeros(ctx, kv_seqs * kv_pages * 16 * 128 * 2)?,
-            ring_keys: zeros(ctx, kv_seqs * 16 * 128)?,
+            ring_keys: zeros(ctx, kv_seqs * dgx_kernels::QSA_RING_ROWS * 128)?,
             pool: None,
+            rope_entries: None,
             table,
             cos_sin: cs,
             qsa_seqs: zeros(ctx, 4 * m)?,
@@ -592,7 +603,11 @@ impl DraftHead {
             let (scp, sst) = (self.scores.device_ptr(), self.score_stride as i32);
             let (selp, nsp, tkp) = (self.sel.device_ptr(), self.n_sel.device_ptr(), self.topk_scratch.device_ptr());
             let (partp, core) = (self.part.device_ptr(), self.core.device_ptr());
-            s.launch(&self.k.qsa_prep, &Self::cfg((nsq + mm, 1, 1), 256, 0), &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring_k])?;
+            let cfg = Self::cfg((nsq + mm, 1, 1), 256, 0);
+            match self.rope_entries {
+                None => s.launch(&self.k.qsa_prep, &cfg, &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring_k])?,
+                Some(e) => s.launch(&self.k.qsa_prep, &cfg, &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring_k, e])?,
+            }
             s.launch(&self.k.qsa_score, &Self::cfg((48, 1, 1), 256, dgx_kernels::QSA_SELECT_SCORE_IX16_SMEM), &mut args![iqo, seqs, ns, tbl, tw, ck, scp, sst])?;
             s.launch(&self.k.qsa_topk, &Self::cfg((8, mm, 1), 256, 0), &mut args![scp, sst, seqs, ns, selp, nsp, tkp])?;
             if self.seq_rows > dgx_kernels::QSA_ATTEND_ROWS && m > dgx_kernels::QSA_ATTEND_ROWS {

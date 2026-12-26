@@ -644,8 +644,17 @@ fi
 if real ctr-setup-no-tty 0; then
 	expect ctr-setup-no-tty-not-started silent "setup got:"
 	expect ctr-setup-no-tty-last-line test "$(tail -n 1 "$R/out")" = "This run set up no model and started no server. Next, on a terminal: dgxer setup"
-	expect ctr-setup-no-tty-says-next says "  dgxer setup --yes --recipe qwen4"
+	expect ctr-setup-no-tty-says-next grep -qx "  dgxer setup --yes --recipe qwen4-nvfp4" "$R/out"
 fi
+# The next steps name the default recipe as the installed release knows it: the new names came with v1.11.
+sed '$d' "$INSTALL" >"$WORK/functions.sh"
+next_recipe() { # VERSION-DIRECTORY WANTED-NAME
+	# shellcheck source=/dev/null
+	[ "$(. "$WORK/functions.sh"; SHARE=/x BIN=/x DRY_RUN=0 IMAGE=x; has_setup() { :; }; next_steps "$1" container | sed -n 's/^  dgxer setup --yes --recipe //p')" = "$2" ]
+}
+expect next-recipe-v1.10 next_recipe v1.10-container qwen4
+expect next-recipe-v1.11 next_recipe v1.11-container qwen4-nvfp4
+expect next-recipe-v1.11-source next_recipe v1.11 qwen4-nvfp4
 if real ctr-setup-yes-alone 0 --yes; then expect ctr-setup-yes-alone-not-started silent "setup got:"; fi
 if real ctr-setup-yes-recipe 0 --yes --recipe qwen4 --recipe=qwen38; then
 	expect ctr-setup-yes-recipe-args says "setup got: setup --yes --recipe qwen4 --recipe qwen38 group="

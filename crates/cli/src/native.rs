@@ -1,11 +1,12 @@
 //! The native backend at run time: where the source tree and the binaries are, the run records that `dgxer start`
 //! writes and `dgxer stop` and `dgxer status` read, the health probe, and the host checks of `dgxer doctor`.
 //!
-//! A run record is `${XDG_STATE_HOME:-~/.local/state}/dgxer/run/<recipe>.json`: the server's pid, its executable,
+//! A run record is `${XDG_STATE_HOME:-~/.local/state}/dgxer/run/<recipe's key>.json`: the server's pid, its executable,
 //! the address it serves, its log and config file. `stop` and `status` act on a pid only while `/proc/<pid>/exe`
 //! still names the recorded executable, so a pid the kernel has reused for another program is never signalled.
 
 use crate::plan::Cmd;
+use crate::store;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -236,7 +237,20 @@ pub const SECRET_SETTINGS: &[&str] = &["api_key"];
 /// The `args` and `cwd` of a record written by the running `dgxer start`.
 pub fn start_invocation() -> (Option<Vec<String>>, Option<String>) {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    (record_args(args), std::env::current_dir().ok().map(|d| d.display().to_string()))
+    (record_args(with_recipe_key(args, &store::names())), std::env::current_dir().ok().map(|d| d.display().to_string()))
+}
+
+/// `args` with the key in the place of the recipe's name: after a rollback, a release that does not know the new names
+/// starts the server again with them.
+pub fn with_recipe_key(mut args: Vec<String>, names: &store::Names) -> Vec<String> {
+    for i in 0..args.len() {
+        if let Some(n) = args[i].strip_prefix("--recipe=") {
+            args[i] = format!("--recipe={}", names.key(n));
+        } else if i > 0 && args[i - 1] == "--recipe" {
+            args[i] = names.key(&args[i]).to_string();
+        }
+    }
+    args
 }
 
 /// `args` for a run record, or None when one of them sets a secret setting (`--set api_key=...`, `--set=serve.api_key=...`):
@@ -342,6 +356,20 @@ pub fn pid_exe(pid: u32) -> std::io::Result<String> {
     let p = std::fs::read_link(format!("/proc/{pid}/exe"))?;
     let s = p.display().to_string();
     Ok(s.strip_suffix(" (deleted)").map(str::to_string).unwrap_or(s))
+}
+
+/// The context (`max_model_len`) of the server that `rec` started, from the settings file that it was started with. None when
+/// the file is missing, cannot be read, or was written again after the start: it may then not be what the server runs with.
+pub fn started_context(rec: &RunRecord) -> Option<usize> {
+    let written = std::fs::metadata(&rec.config).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    if written > rec.started {
+        return None;
+    }
+    let set: toml::Table = std::fs::read_to_string(&rec.config).ok()?.parse().ok()?;
+    match set.get("max_model_len") {
+        Some(v) => usize::try_from(v.as_integer()?).ok(),
+        None => Some(crate::clients::DEFAULT_CONTEXT),
+    }
 }
 
 pub fn liveness(rec: &RunRecord) -> Liveness {
@@ -466,7 +494,7 @@ pub fn start_lock(dir: &Path, recipe: &str) -> Result<std::fs::File> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).with_context(|| format!("opening {}", p.display()))?;
     match f.try_lock() {
         Ok(()) => Ok(f),
-        Err(std::fs::TryLockError::WouldBlock) => bail!("another dgxer start of recipe {recipe} is under way, or a dgxer stop: wait for it, then dgxer status"),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("another dgxer start of recipe {} is under way, or a dgxer stop: wait for it, then dgxer status", store::names().shown(recipe)),
         Err(std::fs::TryLockError::Error(e)) => Err(anyhow!(e).context(format!("locking {}", p.display()))),
     }
 }
@@ -805,6 +833,31 @@ pub fn mem_available_gib(meminfo: &str) -> Option<f64> {
     })
 }
 
+/// doctor's memory line with image input on. `needed`: the bytes the server's start check asks of MemAvailable, so
+/// the line passes exactly when a start would.
+pub fn image_memory_check(available_gib: Option<f64>, needed: u64, refusal: Option<&str>) -> Check {
+    // The server's own words, with the ways to get room, one a line.
+    if let Some(text) = refusal {
+        return Check::new(Level::Warn, "memory", text.replace('\n', "\n      "));
+    }
+    let want = needed as f64 / f64::from(1u32 << 30);
+    let Some(g) = available_gib else {
+        return Check::new(Level::Warn, "memory", format!("cannot read MemAvailable (the server needs {want:.1} GiB with image input)"));
+    };
+    if g * f64::from(1u32 << 30) >= needed as f64 {
+        Check::new(Level::Ok, "memory", format!("{g:.1} GiB available (the server needs {want:.1} with image input)"))
+    } else {
+        Check::new(
+            Level::Warn,
+            "memory",
+            format!(
+                "{g:.1} GiB available, the server needs {want:.1} with image input and would not start: stop other GPU or \
+                 memory-heavy work, or set a smaller kv_tokens or vision_max_image_pixels"
+            ),
+        )
+    }
+}
+
 /// Runs a command and returns its stdout when it exits 0.
 pub fn output_of(argv: &[&str]) -> Option<String> {
     let out = std::process::Command::new(argv[0]).args(&argv[1..]).output().ok()?;
@@ -960,6 +1013,28 @@ mod tests {
         let addrs = [closed, l.local_addr().unwrap()];
         assert!(connect_any(addrs, Duration::from_millis(500)).is_some());
         assert!(connect_any([closed], Duration::from_millis(500)).is_none());
+    }
+
+    /// A rolled back release starts a server again with these arguments, and it knows the old names alone.
+    #[test]
+    fn a_record_holds_the_recipes_key_in_the_start_arguments() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let n = store::Names::default();
+        for (given, want) in [
+            (&["start", "--recipe", "qwen4-nvfp4", "--detach"][..], &["start", "--recipe", "qwen4", "--detach"][..]),
+            (&["start", "--detach", "--recipe=qwen38-fp4local"], &["start", "--detach", "--recipe=qwen38"]),
+            (&["start", "--recipe", "qwen4"], &["start", "--recipe", "qwen4"]),
+            (&["start", "--recipe", "mine", "--set", "model=qwen4-nvfp4"], &["start", "--recipe", "mine", "--set", "model=qwen4-nvfp4"]),
+            (&["start", "--recipe"], &["start", "--recipe"]),
+        ] {
+            assert_eq!(with_recipe_key(v(given), &n), v(want));
+        }
+        // A user's own recipe with a new name keeps it.
+        let d = tmp("own-name");
+        std::fs::write(d.join("qwen4-nvfp4.toml"), "").unwrap();
+        let own = store::Names::load(Some(&d));
+        assert_eq!(with_recipe_key(v(&["start", "--recipe", "qwen4-nvfp4"]), &own), v(&["start", "--recipe", "qwen4-nvfp4"]));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1388,6 +1463,22 @@ mod tests {
         let gib = mem_available_gib("MemTotal: 1 kB\nMemAvailable:   104857600 kB\n").unwrap();
         assert!((gib - 100.0).abs() < 1e-9);
         assert_eq!(Check::new(Level::Warn, "memory", "low").line(), "WARN  memory: low");
+    }
+
+    /// The server refuses when the bytes it asks for are more than MemAvailable, which /proc/meminfo states in kB.
+    #[test]
+    fn doctor_passes_with_image_input_exactly_when_the_server_starts() {
+        let needed: u64 = 116 << 30;
+        let gib = |kb: u64| mem_available_gib(&format!("MemAvailable: {kb} kB\n"));
+        assert_eq!(image_memory_check(gib(needed / 1024), needed, None).level, Level::Ok);
+        let under = image_memory_check(gib(needed / 1024 - 1), needed, None);
+        assert_eq!(under.level, Level::Warn);
+        assert!(under.detail.contains("needs 116.0") && under.detail.contains("kv_tokens"), "{}", under.detail);
+        assert_eq!(image_memory_check(None, needed, None).level, Level::Warn);
+        // What the server says is what doctor says: every line, in order, under the check's name.
+        let said = "not enough memory\nTo get room:\npass_rows = 8192\nkv_tokens = 640";
+        let told = image_memory_check(gib(needed / 1024 - 1), needed, Some(said));
+        assert_eq!(told.line(), "WARN  memory: not enough memory\n      To get room:\n      pass_rows = 8192\n      kv_tokens = 640");
     }
 
     /// The disk a preparation needs is the recipe's: 50 GiB is enough for one model and not for the other.

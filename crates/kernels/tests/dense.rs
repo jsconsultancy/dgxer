@@ -19,6 +19,9 @@ use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
 use dgx_kernels::{FATBIN, dense, names};
 use dgx_model::CheckpointIndex;
 
+const H: usize = dgx_shapes::HIDDEN;
+const XW: usize = dgx_shapes::XW;
+const HC: usize = dgx_shapes::HC;
 const MS: [usize; 6] = [1, 2, 5, 8, 17, 32];
 const L: &str = "model.language_model.";
 
@@ -250,7 +253,7 @@ fn gemv_in_case(tag: &str, tensors: &[&str]) {
         let out = zeros::<u16>(&e.ctx, m * n);
         let f = e.module.function(names::GEMV_IN[dense::variant(m)]).unwrap();
         let (wp, sp, st, xp, ldx, mm, op, ldo) =
-            (p.w.device_ptr(), p.s.device_ptr(), p.strips as i32, xd.device_ptr(), 2560i32, m as i32, out.device_ptr(),
+            (p.w.device_ptr(), p.s.device_ptr(), p.strips as i32, xd.device_ptr(), H as i32, m as i32, out.device_ptr(),
              n as i32);
         unsafe {
             // Qwen4 builds take a row-scale pointer last (kernels/shapes.cuh DGX_RS_PARAM); 0 = none.
@@ -303,11 +306,15 @@ fn proj_out_case(tag: &str, tensor: &str) {
     let p = pack(&e, &[tensor]);
     assert_eq!(p.checksums().to_vec(), fx[&format!("{tag}.checksum")].u64s(), "{tag}: packed weight differs from NumPy");
     let x = fx[&format!("{tag}.x")].u16s();
+    // The projection's input width: the GDN values, or the attention heads.
+    let width = if tensor.contains("linear_attn") { dgx_shapes::NV * dgx_shapes::GDN_DIM } else { dgx_shapes::NQ * dgx_shapes::HEAD_DIM };
+    assert_eq!(fx[&format!("{tag}.x")].shape, vec![32, width], "{tag}: the fixture's input");
+    let ldx = width as i32;
     let x_res = fx[&format!("{tag}.X")].u16s();
     let inj = fx[&format!("{tag}.inj")].u16s();
     let y = fx[&format!("{tag}.y")].f32s();
     let want = fx[&format!("{tag}.Xout")].u16s();
-    const W: usize = 10240;
+    const W: usize = XW;
     let xd = upload(&e.ctx, &x);
     let injd = upload(&e.ctx, &inj);
     let partial = zeros::<f32>(&e.ctx, dense::PROJ_OUT_PARTIAL_FLOATS);
@@ -317,8 +324,8 @@ fn proj_out_case(tag: &str, tensor: &str) {
         let res = upload(&e.ctx, &x_res[..m * W]);
         let f = e.module.function(names::GEMV_PROJ_OUT[dense::variant(m)]).unwrap();
         let (wp, sp, xp, ldx, mm, rp, ldr, ip, ldi, pp, cp) = (
-            p.w.device_ptr(), p.s.device_ptr(), xd.device_ptr(), 6144i32, m as i32, res.device_ptr(), W as i32,
-            injd.device_ptr(), 4i32, partial.device_ptr(), counters.device_ptr(),
+            p.w.device_ptr(), p.s.device_ptr(), xd.device_ptr(), ldx, m as i32, res.device_ptr(), W as i32,
+            injd.device_ptr(), HC as i32, partial.device_ptr(), counters.device_ptr(),
         );
         unsafe {
             dgx_gpu::launch_plus!(e.stream, &f, &cfg_po(dense::PROJ_OUT_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64;
@@ -332,11 +339,11 @@ fn proj_out_case(tag: &str, tensor: &str) {
         // 1e-4 x the row RMS of y for accumulation order.
         let mut worst = 0f32;
         for r in 0..m {
-            let yr = &y[r * 2560..(r + 1) * 2560];
+            let yr = &y[r * H..(r + 1) * H];
             let atol = 1e-4 * rms(yr);
             for j in 0..W {
                 let (g, w) = (bf(got[r * W + j]), bf(want[r * W + j]));
-                let tol = bf_ulp(w) + yr[j % 2560].abs() / 64.0 + atol;
+                let tol = bf_ulp(w) + yr[j % H].abs() / 64.0 + atol;
                 let err = (g - w).abs();
                 assert!(err <= tol, "{tag} M={m} row {r} col {j}: got {g}, want {w}, tol {tol}");
                 worst = worst.max(err / tol);
@@ -392,12 +399,12 @@ fn hc_pre_case(tag: &str, prefix: &str, inject: bool) {
     for m in MS {
         let f = e.module.function(names::HC_PRE[dense::variant(m)]).unwrap();
         f.set_max_dynamic_shared_mem(dense::HC_PRE_SMEM_BYTES).unwrap();
-        let bi = zeros::<u16>(&e.ctx, m * 2560);
-        let inj = zeros::<u16>(&e.ctx, m * 4);
+        let bi = zeros::<u16>(&e.ctx, m * H);
+        let inj = zeros::<u16>(&e.ctx, m * HC);
         let ds = pd.strips as i32;
         let (xp, ldx, mm, np, wd, sd, wu, su, bp, ldb, ip, eps, pp, rp, ap, barp) = (
-            xd.device_ptr(), 10240i32, m as i32, nd.device_ptr(), pd.w.device_ptr(), pd.s.device_ptr(),
-            pu.w.device_ptr(), pu.s.device_ptr(), bi.device_ptr(), 2560i32, inj.device_ptr(), 1e-6f32,
+            xd.device_ptr(), XW as i32, m as i32, nd.device_ptr(), pd.w.device_ptr(), pd.s.device_ptr(),
+            pu.w.device_ptr(), pu.s.device_ptr(), bi.device_ptr(), H as i32, inj.device_ptr(), 1e-6f32,
             pbuf.device_ptr(), rr.device_ptr(), act.device_ptr(), bar.device_ptr(),
         );
         unsafe {
@@ -419,10 +426,10 @@ fn hc_pre_case(tag: &str, prefix: &str, inject: bool) {
         let mut worst = 0f32;
         let mut cos = (0f64, 0f64, 0f64);
         for r in 0..m {
-            let wr: Vec<f32> = want_bi[r * 2560..(r + 1) * 2560].iter().map(|&u| bf(u)).collect();
+            let wr: Vec<f32> = want_bi[r * H..(r + 1) * H].iter().map(|&u| bf(u)).collect();
             let atol = 0.01 * rms(&wr);
-            for j in 0..2560 {
-                let (g, w) = (bf(got[r * 2560 + j]), wr[j]);
+            for j in 0..H {
+                let (g, w) = (bf(got[r * H + j]), wr[j]);
                 let tol = w.abs() / 64.0 + atol;
                 let err = (g - w).abs();
                 assert!(err <= tol, "{tag} M={m} row {r} col {j}: got {g}, want {w}, tol {tol}");
@@ -439,9 +446,9 @@ fn hc_pre_case(tag: &str, prefix: &str, inject: bool) {
             // Injection logits: 2^-7 |ref| (one BF16 ulp) + 2e-3 x the RMS of the
             // row's four logits.
             for r in 0..m {
-                let wr: Vec<f32> = want_inj[r * 4..r * 4 + 4].iter().map(|&u| bf(u)).collect();
-                for j in 0..4 {
-                    let (g, w) = (bf(gi[r * 4 + j]), wr[j]);
+                let wr: Vec<f32> = want_inj[r * HC..r * HC + HC].iter().map(|&u| bf(u)).collect();
+                for j in 0..HC {
+                    let (g, w) = (bf(gi[r * HC + j]), wr[j]);
                     let tol = w.abs() / 128.0 + 2e-3 * rms(&wr);
                     assert!((g - w).abs() <= tol, "{tag} inj M={m} row {r} {j}: got {g}, want {w}");
                 }
@@ -451,9 +458,9 @@ fn hc_pre_case(tag: &str, prefix: &str, inject: bool) {
         outs.push((m, got));
         outs_inj.push((m, gi));
     }
-    assert_batch_invariant(&outs, 2560, tag);
+    assert_batch_invariant(&outs, H, tag);
     if inject {
-        assert_batch_invariant(&outs_inj, 4, tag);
+        assert_batch_invariant(&outs_inj, HC, tag);
     }
 }
 
@@ -505,7 +512,7 @@ fn lm_head_matches_reference() {
         let lse = zeros::<f32>(&e.ctx, m);
         let f = e.module.function(names::GEMV_LM_HEAD[dense::variant(m)]).unwrap();
         let (wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp, rv) = (
-            p.w.device_ptr(), p.s.device_ptr(), vocab as i32, xd.device_ptr(), 2560i32, m as i32, logits.device_ptr(),
+            p.w.device_ptr(), p.s.device_ptr(), vocab as i32, xd.device_ptr(), H as i32, m as i32, logits.device_ptr(),
             vocab as i32, ck.device_ptr(), ci.device_ptr(), st.device_ptr(), counter.device_ptr(), tv.device_ptr(),
             ti.device_ptr(), lse.device_ptr(), vocab as i32,
         );
@@ -527,7 +534,7 @@ fn lm_head_matches_reference() {
             let row = &lg[r * vocab..(r + 1) * vocab];
             // Logits against the float64 reference on 4096 sampled tokens:
             // 2e-5 x the RMS of the reference top-64 values plus 1e-5 |ref|
-            // (FP32 accumulation of 2560 products in a different order).
+            // (FP32 accumulation of H products in a different order).
             let scale = rms(&top_val_ref[r * k..(r + 1) * k]);
             let tol_of = |v: f32| 2e-5 * scale + 1e-5 * v.abs();
             for (j, &i) in sidx.iter().enumerate() {
@@ -585,7 +592,7 @@ fn lm_head_matches_reference() {
             let lse = zeros::<f32>(&e.ctx, m);
             let f = e.module.function(names::GEMV_LM_HEAD[dense::variant(m)]).unwrap();
             let (wp, sp, v, xp, ldx, mm, lp, ldl, ckp, cip, stp, cp, tvp, tip, lsp, rvv) = (
-                p.w.device_ptr(), p.s.device_ptr(), vocab as i32, xd.device_ptr(), 2560i32, m as i32, logits.device_ptr(),
+                p.w.device_ptr(), p.s.device_ptr(), vocab as i32, xd.device_ptr(), H as i32, m as i32, logits.device_ptr(),
                 vocab as i32, ck.device_ptr(), ci.device_ptr(), st.device_ptr(), counter.device_ptr(), tv.device_ptr(),
                 ti.device_ptr(), lse.device_ptr(), rv as i32,
             );
@@ -636,9 +643,9 @@ fn pdl_chain_equals_serial_launches() {
     let n_in = pin.strips * 8;
 
     let run = |graph: bool| -> (Vec<u16>, Vec<u16>) {
-        let xres = upload(&e.ctx, &x0[..m * 10240]);
-        let bi = zeros::<u16>(&e.ctx, m * 2560);
-        let inj = zeros::<u16>(&e.ctx, m * 4);
+        let xres = upload(&e.ctx, &x0[..m * XW]);
+        let bi = zeros::<u16>(&e.ctx, m * H);
+        let inj = zeros::<u16>(&e.ctx, m * HC);
         let proj = zeros::<u16>(&e.ctx, m * n_in);
         let pbuf = zeros::<f32>(&e.ctx, dense::HC_P_FLOATS);
         let rr = zeros::<f32>(&e.ctx, dense::HC_RRMS_FLOATS);
@@ -659,22 +666,22 @@ fn pdl_chain_equals_serial_launches() {
             );
             e.stream
                 .launch(&fh, &cfg(dense::HC_PRE_THREADS, dense::HC_PRE_SMEM_BYTES),
-                        &mut args![xp, 10240i32, mm, np, wd, sd, ds, wu, su, bp, 2560i32, ip, 1e-6f32, pp, rp, ap, barp])
+                        &mut args![xp, XW as i32, mm, np, wd, sd, ds, wu, su, bp, H as i32, ip, 1e-6f32, pp, rp, ap, barp])
                 .unwrap();
             if !graph {
                 e.stream.synchronize().unwrap();
             }
             let (wp, sp, st, op) = (pin.w.device_ptr(), pin.s.device_ptr(), pin.strips as i32, proj.device_ptr());
             dgx_gpu::launch_plus!(e.stream, &fi, &cfg(dense::IN_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64;
-                wp, sp, st, bp, 2560i32, mm, op, n_in as i32)
+                wp, sp, st, bp, H as i32, mm, op, n_in as i32)
             .unwrap();
             if !graph {
                 e.stream.synchronize().unwrap();
             }
-            // proj_out reads the first 6144 gdn_in outputs as its input.
+            // proj_out reads the first outputs of gdn_in, as many as it is wide, as its input.
             let (wp, sp, pa, cp) = (pout.w.device_ptr(), pout.s.device_ptr(), partial.device_ptr(), counters.device_ptr());
             dgx_gpu::launch_plus!(e.stream, &fo, &cfg_po(dense::PROJ_OUT_THREADS, 0), dgx_shapes::IS_QWEN4, 0u64;
-                wp, sp, op, n_in as i32, mm, xp, 10240i32, ip, 4i32, pa, cp)
+                wp, sp, op, n_in as i32, mm, xp, XW as i32, ip, HC as i32, pa, cp)
             .unwrap();
         };
         if graph {
@@ -691,7 +698,7 @@ fn pdl_chain_equals_serial_launches() {
     };
     let (x_serial, p_serial) = run(false);
     let (x_graph, p_graph) = run(true);
-    assert!(p_serial.iter().any(|&v| v != 0) && x_serial != x0[..m * 10240]);
+    assert!(p_serial.iter().any(|&v| v != 0) && x_serial != x0[..m * XW]);
     assert_eq!(p_graph, p_serial, "gdn_in output differs under PDL");
     assert_eq!(x_graph, x_serial, "proj_out residual differs under PDL");
 }

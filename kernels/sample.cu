@@ -250,9 +250,18 @@ sample_prep(const SampleSeq* __restrict__ seqs, const uint32_t* __restrict__ row
     __syncthreads();
     const float m_list = n_allowed > 0 ? l_s[0] : 0.f;
 
-    // Writes MODE_LIST from the first n sorted allowed candidates.
-    auto write_list = [&](int n, float m) {
+    // Writes MODE_LIST from the first n sorted allowed candidates; `best` is the best allowed token. No filter removes that
+    // one, so n is at least 1. Should n be 0 all the same, the row is greedy: id_s[0] is then unwritten memory.
+    auto write_list = [&](int n, float m, int best) {
         if (threadIdx.x != 0) return;
+        if (n < 1) {
+            d.mode = MODE_GREEDY;
+            d.status = STATUS_OK;
+            d.argmax = best;
+            d.n = 0;
+            d.temp = temp;
+            return;
+        }
         float z = 0.f;
         for (int i = 0; i < n; ++i) {
             const float e = expf(l_s[i] - m);
@@ -295,15 +304,15 @@ sample_prep(const SampleSeq* __restrict__ seqs, const uint32_t* __restrict__ row
                 float z = 0.f;
                 for (int i = 0; i < k; ++i) z += expf(l_s[i] - m);
                 const float limit = sq.top_p * z;
-                float cum = 0.f;
-                int i = 0;
+                float cum = expf(l_s[0] - m);  // the best token stays, also with top_p 0
+                int i = 1;
                 while (i < k && cum < limit) cum += expf(l_s[i++] - m);
                 k = i;
             }
             list_n = k;
         }
         __syncthreads();
-        write_list(list_n, m_list);
+        write_list(list_n, m_list, id_s[0]);
         pdl_launch_dependents();
         return;
     }
@@ -366,7 +375,9 @@ sample_prep(const SampleSeq* __restrict__ seqs, const uint32_t* __restrict__ row
             const float l = logit / temp;
             if (allowed(mask, words, row, x) && fkey(l) >= thr) z += fx(expf(l - m));
         });
-        const unsigned long long limit = (unsigned long long)((double)sq.top_p * (double)block_sum<NT>(z, sm_u));
+        // At least 1, so the best token stays: with 0 (top_p 0, or so small that it rounds to 0) the select below would
+        // return a key above every token.
+        const unsigned long long limit = max(1ull, (unsigned long long)((double)sq.top_p * (double)block_sum<NT>(z, sm_u)));
         // Try the candidates first: if the mass reaches the limit at a key
         // above every non-candidate, that key is the answer.
         if (threadIdx.x == 0) {
@@ -396,7 +407,7 @@ sample_prep(const SampleSeq* __restrict__ seqs, const uint32_t* __restrict__ row
             list_n = n;
         }
         __syncthreads();
-        write_list(list_n, m);
+        write_list(list_n, m, b.id);
         pdl_launch_dependents();
         return;
     }

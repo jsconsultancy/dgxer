@@ -10,7 +10,7 @@ use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, WaitCond, arg
 use dgx_kernels::{FATBIN, names};
 use dgx_model::{CheckpointIndex, ModelConfig, default_checkpoint_dir};
 use dgx_ple::table::DirectBuf;
-use dgx_ple::{NgramHasher, PleReader, PleTable, ROW_BYTES, ReaderConfig};
+use dgx_ple::{NgramHasher, PleReader, PleTable, ReaderConfig, RowFormat};
 use dgx_spec::driver::RoundDriver;
 use dgx_spec::round::RoundBufs;
 use dgx_spec::sample::SampleSeq;
@@ -46,9 +46,17 @@ fn rounds_with_ple_join_and_draft_prefetch() {
     let len: Vec<u32> = prompts.iter().map(|p| p.len() as u32 - 1).collect();
     b.reset(&params, &last, &len, &[4, 6], 8, 0.0).unwrap();
 
-    let e8 = DeviceBuffer::<u8>::alloc(&ctx, 32 * 2560).unwrap();
+    // The gather follows the table's row format, as in the engine: one thread per uint4 of a token, and the cache's slot is one row.
+    let slot_bytes = table.format.slot_bytes();
+    let gather_name = match table.format {
+        RowFormat::Fp8 { .. } if dgx_shapes::IS_QWEN4 => names::PLE_GATHER_F8,
+        RowFormat::Fp8 { .. } | RowFormat::Bf16 => names::PLE_GATHER,
+        RowFormat::Nvfp4 { .. } => panic!("this test has no gather for a checkpoint with NVFP4 rows"),
+    };
+    let gather_threads = (dgx_shapes::NGRAM_HEADS * slot_bytes / 16) as u32;
+    let e8 = DeviceBuffer::<u8>::alloc(&ctx, 32 * dgx_shapes::NGRAM_HEADS * slot_bytes).unwrap();
     let (gather, done, target, draft) = (
-        module.function(names::PLE_GATHER).unwrap(),
+        module.function(gather_name).unwrap(),
         module.function(names::PLE_ROUND_DONE).unwrap(),
         module.function(names::ROUND_STUB_TARGET).unwrap(),
         module.function(names::ROUND_STUB_DRAFT).unwrap(),
@@ -72,7 +80,7 @@ fn rounds_with_ple_join_and_draft_prefetch() {
                     s.launch(&done, &LaunchConfig::linear(1, 32), &mut args![tab, rows]).unwrap();
                     return;
                 }
-                s.launch(&gather, &LaunchConfig::linear(r as u32, 160), &mut args![cache, slots, e8p]).unwrap();
+                s.launch(&gather, &LaunchConfig::linear(r as u32, gather_threads), &mut args![cache, slots, e8p]).unwrap();
                 s.launch(&done, &LaunchConfig::linear(1, 32), &mut args![tab, rows]).unwrap();
                 s.launch(&target, &LaunchConfig::linear(r as u32, 64).with_pdl(true), &mut args![st, cl, ci, VOCAB]).unwrap();
             },
@@ -99,7 +107,7 @@ fn rounds_with_ple_join_and_draft_prefetch() {
         let got = e8.to_vec().unwrap();
         for (i, &row) in expect_rows.iter().enumerate() {
             let want = table.read_row_direct(row as u64, &mut buf).unwrap();
-            assert_eq!(&got[i * ROW_BYTES..][..ROW_BYTES], &want[..], "round {round}, entry {i}");
+            assert_eq!(&got[i * slot_bytes..][..slot_bytes], &want[..slot_bytes], "round {round}, entry {i}");
         }
         let fin = drv.poll(&mut b, Some(&mut reader));
         assert_eq!(fin, vec![round]);

@@ -158,6 +158,22 @@ fn chunks(m: &Manifest) -> Vec<Chunk> {
     v
 }
 
+/// The length of a packed weight file with manifest `m`, as [`write`] leaves it.
+pub fn file_bytes(m: &Manifest) -> u64 {
+    let offs = region_offsets(m);
+    chunks(m).iter().map(|c| offs[c.region] + c.region_off + c.len.next_multiple_of(uring::ALIGN)).max().unwrap_or(HEADER_BYTES)
+}
+
+/// Refuses a file that is shorter than its manifest says. A copy that stopped early keeps a good header, and the
+/// weights that it lacks would be whatever the read buffers held before.
+fn check_length(m: &Manifest, file_len: u64, what: &str) -> Result<()> {
+    let need = file_bytes(m);
+    if file_len < need {
+        return Err(Error::Format(what.into(), format!("{file_len} bytes, but its header describes {need}: the file is incomplete; copy or prepare it again")));
+    }
+    Ok(())
+}
+
 /// Writes `w` to `path` as a packed weight file for checkpoint `revision`.
 pub fn write(ctx: &Arc<Context>, stream: &Stream, w: &Weights, revision: &str, path: &Path) -> Result<Stats> {
     let t0 = Instant::now();
@@ -217,6 +233,43 @@ fn check_done(done: &[uring::Done], path: &Path, want: impl Fn(u64) -> u64) -> R
     Ok(())
 }
 
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_shorter_than_its_manifest_is_refused() {
+        for region_bytes in [[SLOT_BYTES + 5, 0, 0, 0], [7, SLOT_BYTES, 3 * BLOB_ALIGN + 1, 4096], [1, 1, 1, 0]] {
+            let m = Manifest::from_parts(Vec::new(), region_bytes);
+            let need = file_bytes(&m);
+            // The last region that holds something ends the file, at the next aligned byte.
+            let last = REGIONS.into_iter().filter(|&r| region_bytes[r as usize] > 0).last().unwrap() as usize;
+            assert_eq!(need, region_offsets(&m)[last] + region_bytes[last].next_multiple_of(uring::ALIGN), "{region_bytes:?}");
+            assert!(check_length(&m, need, "x").is_ok() && check_length(&m, need + 4096, "x").is_ok());
+            for short in [need - 1, need - uring::ALIGN, HEADER_BYTES, 0] {
+                assert!(check_length(&m, short, "x").is_err(), "{region_bytes:?}: {short} of {need}");
+            }
+        }
+        assert_eq!(file_bytes(&Manifest::from_parts(Vec::new(), [0; 4])), HEADER_BYTES);
+    }
+
+    /// The check before a server with image input allocates anything needs the header and nothing else.
+    #[test]
+    fn the_check_for_vision_needs_the_header_only() {
+        let path = std::env::temp_dir().join(format!("dgxw-vision-check-{}", std::process::id()));
+        let mut header = encode_header(&Manifest::from_parts(Vec::new(), [4096, 0, 0, 0]), "rev").unwrap();
+        header.resize(HEADER_BYTES as usize, 0);
+        std::fs::write(&path, header).unwrap();
+        let (read, other) = (read_manifest(&path, "rev"), read_manifest(&path, "another"));
+        std::fs::remove_file(&path).unwrap();
+        // More than any machine has.
+        let need = load_bytes(&read.unwrap());
+        let e = crate::check_memory_with_vision(need, crate::VisionMemory { pool: 1 << 60, tower: 0, engine: 0, pictures: 0 }, crate::mem_available().unwrap()).unwrap_err();
+        assert!(matches!(e, Error::MemoryWithVision { .. }), "{e}");
+        assert!(matches!(other, Err(Error::Format(..))), "{other:?}");
+    }
+}
+
 /// Reads only the header of a packed weight file.
 pub fn read_manifest(path: &Path, revision: &str) -> Result<Manifest> {
     use std::io::Read;
@@ -224,6 +277,15 @@ pub fn read_manifest(path: &Path, revision: &str) -> Result<Manifest> {
     let mut b = vec![0u8; HEADER_BYTES as usize];
     f.read_exact(&mut b).map_err(|e| Error::Io(path.display().to_string(), e))?;
     decode_header(&b, revision, &path.display().to_string())
+}
+
+/// The pinned buffers [`read`] stages a file through.
+const STAGING_BYTES: u64 = SLOTS as u64 * SLOT_BYTES;
+
+/// What loading the weights of `manifest` takes: the regions and the staging buffers. The `need` of
+/// [`check_memory_with_vision`](crate::check_memory_with_vision); [`read`] checks it again.
+pub fn load_bytes(manifest: &Manifest) -> u64 {
+    manifest.total_bytes() + STAGING_BYTES
 }
 
 /// Loads a packed weight file into newly allocated regions. With
@@ -236,14 +298,19 @@ pub fn read(ctx: &Arc<Context>, stream: &Stream, path: &Path, revision: &str, dr
         uring::drop_cached_pages(&file);
     }
     let manifest = read_manifest(path, revision)?;
-    let weights = Weights::alloc(ctx, manifest, SLOTS as u64 * SLOT_BYTES)?;
+    let file_len = file.metadata().map_err(|e| Error::Io(path.display().to_string(), e))?.len();
+    check_length(&manifest, file_len, &path.display().to_string())?;
+    if file_len > file_bytes(&manifest) {
+        // The rest is never read, so the weights are whole. But no dgxer writes such a file.
+        eprintln!("warning: {}: {file_len} bytes, but its header describes {}", path.display(), file_bytes(&manifest));
+    }
+    let weights = Weights::alloc(ctx, manifest, STAGING_BYTES)?;
     let staging = HostBuffer::<u8>::alloc_zeroed(ctx, SLOTS * SLOT_BYTES as usize)?;
     let host = staging.as_slice().as_ptr() as *mut u8;
     let offs = region_offsets(&weights.manifest);
     let chunks = chunks(&weights.manifest);
     let mut ring = Ring::new(QUEUE_DEPTH)?;
     let fd = file.as_raw_fd();
-    let file_len = file.metadata().map_err(|e| Error::Io(path.display().to_string(), e))?.len();
     struct Slot {
         chunk: Option<usize>,
         pending: usize,
@@ -292,7 +359,7 @@ pub fn read(ctx: &Arc<Context>, stream: &Stream, path: &Path, revision: &str, dr
             let c = &chunks[slots[si].chunk.unwrap()];
             let o = (d.tag & 0xffff_ffff_ffff) * uring::ALIGN;
             let len = c.len.next_multiple_of(uring::ALIGN);
-            let want = uring::MAX_REQUEST.min(len - o).min(file_len.saturating_sub(offs[c.region] + c.region_off + o));
+            let want = uring::MAX_REQUEST.min(len - o);
             if d.result < 0 || (d.result as u64) < want {
                 return Err(Error::Io(path.display().to_string(), std::io::Error::other(format!("read: result {}", d.result))));
             }

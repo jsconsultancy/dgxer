@@ -1,9 +1,9 @@
-# Built-in recipe: Qwen4-35B-A3B from NVIDIA's FP4-Local checkpoint. The server settings are recipe qwen4's; the
+# Built-in recipe: Qwen4-35B-A3B from NVIDIA's FP4-Local checkpoint. The server settings are recipe qwen4-nvfp4's; the
 # checkpoint and its prepared weights are its own.
 
 [recipe]
 name = "qwen4-fp4local"
-extends = "qwen4"
+extends = "qwen4-nvfp4"
 description = "Qwen4-35B-A3B, NVIDIA FP4-Local checkpoint, FP8 dense weights"
 
 [model]

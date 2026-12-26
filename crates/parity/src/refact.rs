@@ -302,10 +302,11 @@ mod tests {
 
     /// Runs the logits self-check on the first recorded prompt when the
     /// reference set and the checkpoint are present (`cargo test -- --ignored`).
+    /// `DGX_REF_ACTIVATIONS` names the folder of the set; without it, results/ref-activations.
     #[test]
     #[ignore = "needs results/ref-activations and the checkpoint"]
     fn selfcheck_first_prompt() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/ref-activations");
+        let dir = std::env::var_os("DGX_REF_ACTIVATIONS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../results/ref-activations"), Into::into);
         let index = Index::open(&dir).unwrap();
         let r = RefActivations::open(&dir.join(&index.prompts[0].file)).unwrap();
         let ckpt = dgx_model::CheckpointIndex::open(&dgx_model::default_checkpoint_dir().unwrap()).unwrap();

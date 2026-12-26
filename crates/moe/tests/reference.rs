@@ -296,8 +296,12 @@ fn layer_23() {
 
 #[test]
 #[ignore = "launches CUDA: run under the GPU lock"]
-fn layer_47() {
-    layer_test(47);
+fn last_layer() {
+    let Some(all) = parse() else { return };
+    let last = all.iter().map(|c| c.layer).max().unwrap();
+    assert!(last > 0, "the reference holds layer 0 only");
+    println!("last layer of the reference: {last}");
+    layer_test(last);
 }
 
 #[test]
@@ -453,10 +457,12 @@ fn wide_rows_match_32_row_halves() {
     let s = MoeScratch::new(&g.ctx, R).unwrap();
     assert_eq!(s.max_expert_rows(), R);
 
-    // NVFP4 routed experts: 7 in every row, 300 in rows 0..40, the rest from
-    // a pool of 96 (so other items also collect many members).
-    let pool: Vec<i32> = (0..96).map(|k| 11 + 5 * k).collect();
-    let ids = wide_ids(R, 7, 300, &pool);
+    // NVFP4 routed experts: 7 in every row, one more in rows 0..40, the rest from
+    // a pool of 96 (so other items also collect many members), spread over the model's experts.
+    let step = if NUM_EXPERTS >= 512 { 5 } else { 2 };
+    let (most, pool) = (step * 58 + 10, (0..96).map(|k| 11 + step * k).collect::<Vec<i32>>());
+    assert!(most < NUM_EXPERTS as i32 && pool[95] < NUM_EXPERTS as i32 && !pool.contains(&most));
+    let ids = wide_ids(R, 7, most, &pool);
     for rows in [64usize, 48, 33] {
         let (x, ids, w, sw) = (&x[..rows * HIDDEN], &ids[..rows * TOP_K], &w[..rows * TOP_K], &sw[..rows]);
         let full = run_forced(&g, &s, &ml, x, ids, w, sw);

@@ -19,6 +19,7 @@ pub mod cold;
 pub mod dgxw;
 pub mod plan;
 pub mod uring;
+pub mod vision;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -53,6 +54,22 @@ pub enum Error {
          MemAvailable is {avail_gb:.1} GB"
     )]
     Memory { need_gb: f64, reserve_gb: f64, avail_gb: f64 },
+    #[error(
+        "not enough memory for image input: this start needs {total_gib:.1} GiB and MemAvailable is {avail_gib:.1} GiB \
+         (regions and staging {need_gib:.1}, key-value pool and snapshots {pool_gib:.1}, vision tower {tower_gib:.1}, the \
+         engine's other buffers and the process {engine_gib:.1}, pictures in host memory {pictures_gib:.1}, reserve \
+         {reserve_gib:.1})"
+    )]
+    MemoryWithVision {
+        total_gib: f64,
+        need_gib: f64,
+        pool_gib: f64,
+        tower_gib: f64,
+        engine_gib: f64,
+        pictures_gib: f64,
+        reserve_gib: f64,
+        avail_gib: f64,
+    },
     #[error("{0}: not a packed weight file for this engine: {1}")]
     Format(String, String),
 }
@@ -203,6 +220,75 @@ pub fn check_memory_against(need: u64, avail: u64) -> Result<()> {
         return Err(Error::Memory { need_gb: gb(need), reserve_gb: gb(RESERVE_BYTES), avail_gb: gb(avail) });
     }
     Ok(())
+}
+
+/// The memory a server with image input takes beside the packed weights and their staging, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisionMemory {
+    /// The key-value pool, its draft layer and the snapshots.
+    pub pool: u64,
+    /// The vision tower's weights and buffers, and the pictures' rows.
+    pub tower: u64,
+    /// What the engine takes beside the three: its prompt pass buffers, the lanes' state, the row cache and the
+    /// process.
+    pub engine: u64,
+    /// The host memory of the pictures held and of the decoders.
+    pub pictures: u64,
+}
+
+/// The least MemAvailable with which a server with image input starts: `need`, every part of `vision` and
+/// [`RESERVE_BYTES`].
+pub fn required_with_vision(need: u64, vision: VisionMemory) -> u64 {
+    let VisionMemory { pool, tower, engine, pictures } = vision;
+    [pool, tower, engine, pictures, RESERVE_BYTES].into_iter().fold(need, u64::saturating_add)
+}
+
+/// [`check_memory_against`] for a server with image input: refuses below [`required_with_vision`].
+pub fn check_memory_with_vision(need: u64, vision: VisionMemory, avail: u64) -> Result<()> {
+    let VisionMemory { pool, tower, engine, pictures } = vision;
+    if required_with_vision(need, vision) > avail {
+        // GiB, as `dgxer doctor` states the same numbers.
+        let gib = |b: u64| b as f64 / f64::from(1u32 << 30);
+        return Err(Error::MemoryWithVision {
+            total_gib: gib(required_with_vision(need, vision)),
+            need_gib: gib(need),
+            pool_gib: gib(pool),
+            tower_gib: gib(tower),
+            engine_gib: gib(engine),
+            pictures_gib: gib(pictures),
+            reserve_gib: gib(RESERVE_BYTES),
+            avail_gib: gib(avail),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn every_part_is_counted_and_named_in_the_refusal() {
+        let (need, vision) = (70 * GIB, VisionMemory { pool: 14 * GIB, tower: 3 * GIB, engine: 12 * GIB, pictures: 6 * GIB });
+        let enough = need + 35 * GIB + RESERVE_BYTES;
+        assert!(check_memory_with_vision(need, vision, enough).is_ok());
+        // The number `--check-memory` prints is the one the refusal turns on.
+        assert_eq!(required_with_vision(need, vision), enough);
+        let e = check_memory_with_vision(need, vision, enough - 1).unwrap_err().to_string();
+        for part in ["needs 113.0 GiB", "pool and snapshots 14.0,", "tower 3.0,", "process 12.0,", "host memory 6.0,"] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+    }
+
+    /// The check of a server with image input off is this one, as before.
+    #[test]
+    fn the_check_without_image_input_and_its_text_are_unchanged() {
+        assert!(check_memory_against(70 * GIB, 78 * GIB).is_ok());
+        let e = check_memory_against(70 * GIB, 78 * GIB - 1).unwrap_err().to_string();
+        assert_eq!(e, "not enough memory: the regions and staging need 75.2 GB and the reserve 8.6 GB, MemAvailable is 83.8 GB");
+    }
 }
 
 pub(crate) fn cuda(r: dgx_gpu::sys::CUresult, call: &'static str) -> Result<()> {

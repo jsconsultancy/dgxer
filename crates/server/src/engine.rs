@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::grammar::GrammarMatcher;
+use crate::pictures::{PictureIndex, PictureInput};
 
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
@@ -67,6 +68,8 @@ pub struct GenerateRequest {
     /// Token masks to apply at every step; the engine calls
     /// `compute_mask` before sampling and `consume` after.
     pub grammar: Option<GrammarMatcher>,
+    /// The prompt's pictures, in prompt order. Not empty only for an engine with [`Engine::pictures`].
+    pub pictures: Vec<PictureInput>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -353,6 +356,10 @@ pub trait Engine: Send + Sync + 'static {
     }
     /// How the KV page pool is used (`/metrics`). None: the engine has no such pool, or has not started.
     fn kv_pool(&self) -> Option<KvPool> {
+        None
+    }
+    /// The pictures whose rows the engine has. None: the engine takes no pictures (it has no vision tower).
+    fn pictures(&self) -> Option<Arc<PictureIndex>> {
         None
     }
 }

@@ -1,7 +1,7 @@
 //! OpenAI-compatible server on the GPU engine.
 //!
 //! usage: dgx-serve-cuda --settings-json   (prints the settings table as JSON and exits; no other argument)
-//!        dgx-serve-cuda [--config FILE] [--print-config] [--host 127.0.0.1] [--port 8011] [--checkpoint DIR]
+//!        dgx-serve-cuda [--config FILE] [--print-config] [--check-memory] [--host 127.0.0.1] [--port 8011] [--checkpoint DIR]
 //!                       [--model qwen3.8-flash-next] [--packed FILE.dgxw]
 //!                       [--max-model-len 262144] [--lanes 8] [--snapshots 16]
 //!                       [--kv-tokens 600000] [--pass-rows 16384]
@@ -9,8 +9,8 @@
 //!                       [--no-pack-admission] [--admit-window-ms 2]
 //!                       [--conf-stop P] [--batch-depth D] [--batch-conf-stop P]
 //!                       [--cum-stop P] [--api-key KEY | --api-key-file PATH]
-//!                       [--kv-bf16] [--vision] [--vision-max-image-pixels 4194304]
-//!                       [--vision-max-media-tokens 16384] [--SETTING VALUE ...]
+//!                       [--kv-bf16] [--vision] [--vision-max-image-pixels 16777216]
+//!                       [--vision-max-decoded-bytes 4294967296] [--SETTING VALUE ...]
 //!
 //! Settings ([`dgx_serving::config`], reference SETTINGS.md): every setting has one name `n`, which is
 //! the config file key, the environment variable `DGX_` + upper(n) and the flag `--n`
@@ -23,8 +23,9 @@
 //! non-default: ...` at startup.
 //!
 //! `--vision` (off by default) turns on image input in the server
-//! ([`dgx_server::vision`]): `data:` URI images are parsed, capped and counted,
-//! and a generation request with one gets 501 until the vision tower is built;
+//! ([`dgx_server::vision`]): `data:` URI images are parsed and capped, and the vision
+//! tower turns them into the prompt's rows. It takes memory for its weights and buffers
+//! and for the rows of one full context (the startup line `vision` has the sum);
 //! the engine is unchanged.
 //!
 //! `--max-model-len` (alias `--max-ctx`) is both the server's max_model_len and
@@ -41,6 +42,8 @@
 //! falls below P, at every lane count. Loads the whole model (about 80 GB).
 //! `--api-key` / `--api-key-file` (the file's contents, trimmed; the file wins)
 //! require that key on every route but `/health` ([`dgx_server::auth`]).
+//! Without a key the server answers requests to an IP address, `localhost`, the
+//! machine's own name and the names of `--allowed-hosts NAME,...` only.
 //!
 //! BF16-dense option: a `--packed` file built with
 //! `weights cold --dense-bf16` holds the dense GEMV weights as FP8x2 (their
@@ -79,6 +82,9 @@ use dgx_engine::Options;
 const _: () = assert!(dgx_server::api::DEFAULT_REAL_VOCAB == dgx_engine::VOCAB);
 const _: () = assert!(dgx_server::tokenizer::MODEL_VOCAB as usize == dgx_engine::VOCAB);
 use dgx_serving::{CudaEngine, WorkerConfig, config};
+
+/// The patches that one step of the vision tower takes through a layer; the decode rounds wait for one step at a time.
+const STEP_ROWS: usize = 4096;
 
 #[path = "../../../engine/src/bin/common/load.rs"]
 mod load;
@@ -149,15 +155,17 @@ fn main() -> anyhow::Result<()> {
     let mut vision = dgx_server::vision::VisionConfig::default();
     vision.enabled = cfg.flag("vision");
     vision.max_image_pixels = cfg.parse("vision_max_image_pixels")?;
-    vision.max_media_tokens = cfg.parse("vision_max_media_tokens")?;
+    vision.max_decoded_bytes = cfg.parse("vision_max_decoded_bytes")?;
 
     let ckpt = ckpt.ok_or_else(|| anyhow::anyhow!("no checkpoint; pass --checkpoint"))?;
     // Read before the model loads, so a bad key file fails at once.
     let api_key = dgx_server::auth::load_api_key(api_key, api_key_file.as_deref())?;
+    let hosts = dgx_server::auth::HostNames::new(dgx_server::auth::own_host_name().as_deref(), &host, cfg.str("allowed_hosts"))
+        .map_err(|e| anyhow::anyhow!("allowed_hosts: {e}"))?;
     if vision.enabled {
         vision.validate()?;
     }
-    let kv_pages = Some(kv_tokens.div_ceil(64).max(max_ctx.div_ceil(64) + 1));
+    let kv_pages = Some(dgx_serving::start_memory::kv_pages(kv_tokens, max_ctx));
     wc.spec = match (spec, fixed) {
         (false, _) => None,
         (true, None) => Some(dgx_serving::spec_config(&ckpt)?),
@@ -209,24 +217,65 @@ fn main() -> anyhow::Result<()> {
     if sampled < rv {
         eprintln!("dgx-serve-cuda: sampled vocab {sampled}: the {} reserved ids above it are never sampled", rv - sampled);
     }
-    let opts = Options { max_ctx, lanes, snapshots, kv_pages, max_rows, seq_rows: dgx_serving::seq_rows(wc.spec.as_ref()), kv_fp8, real_vocab: sampled, ..Options::default() };
+    let opts = Options { max_ctx, lanes, snapshots, kv_pages, max_rows, seq_rows: dgx_serving::seq_rows(wc.spec.as_ref()), kv_fp8, real_vocab: sampled, vision: vision.enabled, ..Options::default() };
     // The usable context: the server's max_model_len, from the same function as the worker's checks.
     let seq_rows = opts.seq_rows;
     // The pages a lane holds past its length must cover its rounds in flight (one line on failure).
     dgx_serving::page_reserve_covers(seq_rows, dgx_sched::sched::round_tokens())?;
     let (usable, margin) = (dgx_serving::usable_context(max_ctx, seq_rows), dgx_serving::context_margin(seq_rows));
+    if cfg.check_memory {
+        // A server of the other model would give a number for this checkpoint: it is refused as at a start.
+        load::check_model(&ckpt)?;
+        // The number the start check below turns on, from the same settings, before anything is loaded, and what that
+        // check would say now if it refused.
+        if let Some(sum) = dgx_serving::start_memory::examine(&vision, &ckpt, &packed, &opts, wc.pass_rows, STEP_ROWS)? {
+            println!("memory_needed_bytes = {}", sum.needed);
+            for (part, bytes) in sum.parts {
+                println!("memory_part_{part} = {bytes}");
+            }
+            println!("memory_pool_pages = {}", sum.pool_pages);
+            println!("memory_context_pages = {}", sum.context_pages);
+            println!("memory_page_tokens = {}", dgx_engine::PAGE);
+            for line in sum.refusal.iter().flat_map(|text| text.lines()) {
+                println!("memory_refusal = {line}");
+            }
+        }
+        return Ok(());
+    }
     let dir = ckpt.clone();
     // The most tokens one PLE round carries: a prefill pass (admit: at most min(pass_rows, max_ctx), or one
     // prompt cut at pass_rows) or a decode round (max_rows). The PLE reserve is sized from it, so no prompt can
     // exhaust it.
     let round_bound = wc.pass_rows.min(max_ctx).max(max_rows);
     let precision = cfg.str("qwen4_dense_precision").to_string();
-    let engine = CudaEngine::start(
+    // A picture's patches are 16 x 16 pixels; the tower takes them in squares of four.
+    let most_patches = vision.enabled.then(|| vision.most_patches());
+    let pass_rows = wc.pass_rows;
+    let engine = CudaEngine::start_with_tower(
         move || {
+            // With image input on, before anything is loaded or allocated: the pool, the tower, the engine's other
+            // buffers and the pictures must fit too.
+            let memory = dgx_serving::start_memory::check(&vision, &dir, &packed, &opts, pass_rows, STEP_ROWS)?;
+            // Before the model: a checkpoint without the tower's shard fails at once, with the file's name.
+            // This host copy (under 1 GiB) lives until the tower is on the GPU, and never adds to the sum the check
+            // made: by then the loader's 1 GiB of staging, which the check counts, is freed again, and the prompt
+            // pass buffers and the pictures, which it counts too, do not exist yet.
+            let tower_weights = most_patches.map(|_| dgx_loader::vision::load(&dir)).transpose()?;
             let e = load::engine_from_dgxw_with_round_bound(&dir, &packed, opts, round_bound)?;
             // The pack's dense format must be the setting's (Qwen4); the manifest is known only once the pack is read.
             config::check_dense_pack(&precision, dgx_shapes::IS_QWEN4, e.weights.manifest.dense_bf16()).map_err(dgx_engine::Error::Other)?;
-            Ok(e)
+            let (Some(w), Some(most), Some(memory)) = (tower_weights, most_patches, memory) else { return Ok((e, None)) };
+            use dgx_engine::vision::VisionTower;
+            let tower = VisionTower::new(&e.ctx, &e.module, w, most, STEP_ROWS, dgx_kernels::vision::PosSum::EachStep)?;
+            let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+            eprintln!(
+                "dgx-serve-cuda: vision on: pictures of up to {} pixels, {:.2} GiB for the tower and the pictures' rows, \
+                 up to {:.2} GiB of host memory for pictures being read",
+                most * 256,
+                gib(memory.tower),
+                gib(memory.pictures)
+            );
+            Ok((e, Some(tower)))
         },
         wc,
     )?;
@@ -264,7 +313,7 @@ fn main() -> anyhow::Result<()> {
             eprintln!("dgx-serve-cuda: qwen4 effort names {}", dgx_server::api::qwen4_effort_accepted());
         }
         let auth = if api_key.is_some() { "API key required" } else { "no API key" };
-        let app = dgx_server::auth::protect(dgx_server::api::router(state), api_key);
+        let app = dgx_server::auth::guard(dgx_server::api::router(state), api_key, hosts);
         let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
         eprintln!("dgx-serve-cuda: http://{host}:{port} model {model} engine {desc} ({auth})");
         axum::serve(listener, app).await?;

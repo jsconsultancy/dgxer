@@ -250,7 +250,8 @@ pub fn installer_args(inst: &Install, tag: &str, yes: bool, dry_run: bool) -> Ve
 
 /// The recipes whose build or prepare fingerprint (lock.rs) differs between two source trees: lines of
 /// `<recipe>: <stage>[, <stage>]`, or `<recipe>: could not compare (...)`. A recipe in only one tree is listed as
-/// new or gone. `user` is the user's recipe directory, read on both sides.
+/// new or gone; a built-in recipe under its old name in one tree and its new name in the other is one recipe. `user` is
+/// the user's recipe directory, read on both sides.
 pub fn compare_trees(old: &Path, new: &Path, user: Option<&Path>) -> Result<Vec<String>> {
     let a = Store::load_tree(&old.join("recipes"), user).map_err(|e| anyhow!("the old release's recipes: {e:#}"))?;
     let b = Store::load_tree(&new.join("recipes"), user).map_err(|e| anyhow!("the new release's recipes: {e:#}"))?;
@@ -259,17 +260,18 @@ pub fn compare_trees(old: &Path, new: &Path, user: Option<&Path>) -> Result<Vec<
     names.dedup();
     let mut out = Vec::new();
     for n in names {
+        let shown = b.names.shown(&n);
         match (a.find(&n).is_some(), b.find(&n).is_some()) {
-            (false, true) => out.push(format!("{n}: new in this release")),
-            (true, false) => out.push(format!("{n}: gone in this release")),
+            (false, true) => out.push(format!("{shown}: new in this release")),
+            (true, false) => out.push(format!("{shown}: gone in this release")),
             _ => match (a.resolve(&n), b.resolve(&n)) {
                 (Ok(ra), Ok(rb)) => {
                     let changed: Vec<&str> = ["build", "prepare"].into_iter().filter(|s| lock::fingerprint(&ra, s, &[]) != lock::fingerprint(&rb, s, &[])).collect();
                     if !changed.is_empty() {
-                        out.push(format!("{n}: {}", changed.join(", ")));
+                        out.push(format!("{shown}: {}", changed.join(", ")));
                     }
                 }
-                (Err(e), _) | (_, Err(e)) => out.push(format!("{n}: could not compare ({e:#})")),
+                (Err(e), _) | (_, Err(e)) => out.push(format!("{shown}: could not compare ({e:#})")),
             },
         }
     }

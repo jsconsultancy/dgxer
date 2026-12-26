@@ -88,7 +88,7 @@ impl Engine {
             self.pf_hc(pf, m, "mtp.L0.hc_attn", pf.inj_attn.device_ptr(), None, false)?;
             self.pf_gemm(pf, m, "mtp.L0.qsa.in", pf.block_in.device_ptr(), HID, pf.proj.device_ptr())?;
             let p = "mtp.L0.qsa";
-            let prep = f(dgx_kernels::names::QSA_PREP_KV16_IX16)?;
+            let prep = f(if self.opts.vision { dgx_kernels::names::QSA_PREP_MM_KV16_IX16 } else { dgx_kernels::names::QSA_PREP_KV16_IX16 })?;
             let (stride, seqs, ns, cs) = (QSA_PROJ as i32, kv.seqs, 1i32, kv.cos_sin);
             let (qn, kn, iqn, ikn) = (self.w(&format!("{p}.q_norm")), self.w(&format!("{p}.k_norm")), self.w(&format!("{p}.iq_norm")), self.w(&format!("{p}.ik_norm")));
             let (ks, vs) = (1f32, 1f32);
@@ -105,16 +105,19 @@ impl Engine {
                 }
                 let proj = super::ptr16(&pf.proj, sq.row0 * QSA_PROJ);
                 let (qo, iqo) = (super::ptr16(&pf.q, sq.row0 * dgx_shapes::NQ * dgx_shapes::HEAD_DIM), pf.iq.device_ptr() + (sq.row0 * 4 * 128 * 2) as u64);
-                self.stream.launch(
-                    &prep,
-                    &self.pf_cfg((1 + sq.n as u32, 1, 1), 256, 0),
-                    &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kvp, ckp, ring],
-                )?;
+                let cfg = self.pf_cfg((1 + sq.n as u32, 1, 1), 256, 0);
+                match self.rope_entries() {
+                    None => self.stream.launch(&prep, &cfg, &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kvp, ckp, ring])?,
+                    Some(e) => {
+                        let e = e + (sq.lane * 16) as u64;
+                        self.stream.launch(&prep, &cfg, &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kvp, ckp, ring, e])?
+                    }
+                }
                 // The MTP key ring at each prefix-snapshot boundary the pass crossed (the
                 // target rings' counterpart): raw indexer keys of the 16 rows before it.
                 if self.st.mtp && sq.snaps > 0 {
                     let (base, stride) = self.snap_mtp_ring();
-                    self.snap_rows(pf, sq.snaps, sq.pos0, sq.slots(pf), proj, QSA_PROJ, super::QSA_IK_OFF, 128, 16, 16, base, stride)?;
+                    self.snap_rows(pf, sq.snaps, sq.pos0, sq.slots(pf), proj, QSA_PROJ, super::QSA_IK_OFF, 128, 16, dgx_kernels::QSA_RING_ROWS, base, stride)?;
                 }
             }
         }

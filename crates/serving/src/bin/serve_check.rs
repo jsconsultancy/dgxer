@@ -65,7 +65,7 @@ fn arg<T: std::str::FromStr>(args: &[String], flag: &str, default: T) -> T {
 
 fn greedy(prompt: &[u32], n: u32) -> GenerateRequest {
     let params = SamplingParams { temperature: 0.0, max_tokens: n, ignore_eos: true, ..SamplingParams::default() };
-    GenerateRequest { prompt: prompt.to_vec(), params, grammar: None }
+    GenerateRequest { prompt: prompt.to_vec(), params, grammar: None, pictures: Vec::new() }
 }
 
 /// Drains a handle: the tokens and how it finished.

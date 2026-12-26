@@ -174,6 +174,11 @@ fn check_snap_retention(v: &str) -> Result<(), String> {
     dgx_sched::sched::Retention::from_setting(Some(v), dgx_sched::sched::Retention::Lru).map(|_| ())
 }
 
+/// `allowed_hosts`: the reader's own rule (dgx_server::auth::parse_allowed_hosts).
+fn check_allowed_hosts(v: &str) -> Result<(), String> {
+    dgx_server::auth::parse_allowed_hosts(v).map(|_| ())
+}
+
 fn check_cpu_list(v: &str) -> Result<(), String> {
     dgx_ple::reader::parse_cpu_list(v).map(|_| ()).ok_or_else(|| format!("{v:?}: expected none or CPU numbers separated by commas"))
 }
@@ -201,6 +206,7 @@ pub static SETTINGS: &[Setting] = &[
     row("max_model_len", int(1, dgx_shapes::MAX_CTX as i64), "262144", B, "crates/serving/src/bin/dgx-serve-cuda.rs:106 (main)", "The server's max_model_len and the engine's context per lane; at most the build's MAX_CTX (a kernel ceiling, fixed at build: 262,144 for Qwen3.8, 1,048,576 for Qwen4); a larger value fails at start.").with_aliases(&[Alias { flag: "--max-ctx", value: None }]).checked(check_max_model_len),
     row("api_key", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:128 (main)", "API key every route but /health requires. Unset: no key. Prefer api_key_file.").redacted(),
     row("api_key_file", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs:129 (main)", "File holding the API key (trimmed); wins over api_key."),
+    row("allowed_hosts", Kind::Str, "", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main); crates/server/src/auth.rs (HostNames::new)", "Without an API key: further host names, separated by commas, under which clients may reach the server. IP addresses, localhost, the machine's own name and its .local name always work; any other name gets 403. With a key the server does not check the name.").checked(check_allowed_hosts),
     row("max_body_bytes", int(1, BIG), "67108864", E, "crates/server/src/api.rs:99 (max_body_bytes_from_env)", "Request body limit for every route, in bytes (64 MiB).").existed(),
     row("retry_after_s", int(0, 86400), "5", E, "crates/server/src/api.rs:175 (retry_after_s)", "Retry-After seconds on a 429 (queue full) or 503 (queue timeout)."),
     row("sse_ping_s", int(1, 3600), "10", E, "crates/server/src/api.rs:305 (sse_ping)", "Seconds between keep-alive events on a stream: Anthropic ping events on /v1/messages; SSE comments on /v1/responses, /v1/chat/completions and /v1/completions after that long without an event."),
@@ -209,8 +215,8 @@ pub static SETTINGS: &[Setting] = &[
     row("queue_timeout_s", float(0.0, 1e9), "0", E, "crates/server/src/engine.rs:202 (QueueLimits::from_env)", "Seconds a request may wait for a lane before it ends with 503; 0: no timeout.").existed(),
     // ── image input ──
     row("vision", Kind::Bool, "false", B, "crates/serving/src/bin/dgx-serve-cuda.rs:132 (main)", "Accept images (data: URIs) on the chat, Anthropic and Responses routes."),
-    row("vision_max_image_pixels", int(1, BIG), "4194304", B, "crates/serving/src/bin/dgx-serve-cuda.rs:133 (main)", "Largest image accepted, in pixels as sent; at least vision_min_pixels."),
-    row("vision_max_media_tokens", int(1, BIG), "16384", B, "crates/serving/src/bin/dgx-serve-cuda.rs:134 (main)", "Most image tokens one request may carry."),
+    row("vision_max_image_pixels", int(1, BIG), "16777216", B, "crates/serving/src/bin/dgx-serve-cuda.rs:133 (main)", "Largest image the model sees, in pixels; a larger one is made smaller. At least vision_min_pixels."),
+    row("vision_max_decoded_bytes", int(1, BIG), "4294967296", B, "crates/serving/src/bin/dgx-serve-cuda.rs:134 (main)", "Most bytes of pixels one request's images may take together, at 3 bytes a pixel (4 GiB); over it, 400."),
     row("vision_min_pixels", int(1, BIG), "65536", E, "crates/server/src/vision.rs:62 (min_pixels)", "Smallest resized image in pixels (the preprocessor's min_pixels); smaller images are scaled up."),
     row("vision_max_aspect", float(1.0, 1e6), "200.0", E, "crates/server/src/vision.rs:68 (max_aspect_ratio)", "Largest accepted ratio of an image's long side to its short side."),
     // ── scheduler and admission ──
@@ -324,6 +330,8 @@ fn retired(name: &str, how: &str) -> Option<anyhow::Error> {
 /// The flag that prints [`settings_json`] and exits. It must be the only argument: dgx-serve-cuda checks for it
 /// before it reads the environment or a config file, so the output describes the table, never a resolved value.
 pub const SETTINGS_JSON_FLAG: &str = "--settings-json";
+/// The flag that prints what the start check asks of MemAvailable with image input, and exits before anything is loaded.
+pub const CHECK_MEMORY_FLAG: &str = "--check-memory";
 
 /// The version of [`settings_json`]'s layout. A reader refuses a version it does not know.
 pub const SETTINGS_JSON_VERSION: u32 = 1;
@@ -495,6 +503,8 @@ pub struct Resolved {
     pub file: Option<PathBuf>,
     /// `--print-config` was given.
     pub print: bool,
+    /// `--check-memory` was given.
+    pub check_memory: bool,
 }
 
 /// Resolves every setting from the command line `args` (without the program name), the environment (`env`
@@ -510,6 +520,7 @@ pub fn resolve(args: &[String], env: &dyn Fn(&str) -> Option<String>, read_file:
     // 1. The command line.
     let mut cli: Vec<Option<(String, String)>> = vec![None; n];
     let (mut config_arg, mut print): (Option<String>, bool) = (None, false);
+    let mut check_memory = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -523,6 +534,10 @@ pub fn resolve(args: &[String], env: &dyn Fn(&str) -> Option<String>, read_file:
         }
         if flag == "--print-config" && inline.is_none() {
             print = true;
+            continue;
+        }
+        if flag == CHECK_MEMORY_FLAG && inline.is_none() {
+            check_memory = true;
             continue;
         }
         if flag == "--config" {
@@ -612,7 +627,7 @@ pub fn resolve(args: &[String], env: &dyn Fn(&str) -> Option<String>, read_file:
         };
         values.push(value);
     }
-    let r = Resolved { values, file: path, print };
+    let r = Resolved { values, file: path, print, check_memory };
     let (num, den): (u32, u32) = (r.parse("copy_proven_num")?, r.parse("copy_proven_den")?);
     if num > den {
         bail!("copy_proven_num ({num}) must not exceed copy_proven_den ({den}): a fraction above 1 proves no copy");
@@ -932,6 +947,7 @@ mod tests {
         ("max_model_len", "262144"),
         ("api_key", ""),
         ("api_key_file", ""),
+        ("allowed_hosts", ""),
         ("max_body_bytes", "67108864"),
         ("retry_after_s", "5"),
         ("sse_ping_s", "10"),
@@ -940,8 +956,8 @@ mod tests {
         ("max_waiting", "256"),
         ("queue_timeout_s", "0"),
         ("vision", "false"),
-        ("vision_max_image_pixels", "4194304"),
-        ("vision_max_media_tokens", "16384"),
+        ("vision_max_image_pixels", "16777216"),
+        ("vision_max_decoded_bytes", "4294967296"),
         ("vision_min_pixels", "65536"),
         ("vision_max_aspect", "200.0"),
         ("lanes", "8"),
@@ -1096,7 +1112,7 @@ mod tests {
         assert_eq!(d("vision_min_pixels"), dgx_server::vision::MIN_PIXELS.to_string());
         assert_eq!(f("vision_max_aspect"), dgx_server::vision::MAX_ASPECT_RATIO);
         assert_eq!(d("vision_max_image_pixels"), dgx_server::vision::DEFAULT_MAX_IMAGE_PIXELS.to_string());
-        assert_eq!(d("vision_max_media_tokens"), dgx_server::vision::DEFAULT_MAX_MEDIA_TOKENS.to_string());
+        assert_eq!(d("vision_max_decoded_bytes"), dgx_server::vision::DEFAULT_MAX_DECODED_BYTES.to_string());
         assert_eq!(d("lane_window"), dgx_spec::driver::LANE_WINDOW.to_string());
         assert_eq!(f("soft_48_to_64"), dgx_spec::driver::SOFT_48_TO_64);
         assert_eq!(f("cost_alpha"), dgx_spec::depth::COST_ALPHA);
@@ -1184,7 +1200,7 @@ mod tests {
                 "--prefill-interleave", "--kv-tokens", "770000", "--pass-rows", "8192", "--no-pack-admission",
                 "--admit-window-ms", "5", "--fixed-depth", "4", "--no-spec", "--batch-depth", "3", "--batch-conf-stop",
                 "0.5", "--conf-stop", "0.6", "--cum-stop", "0.1", "--api-key-file", "/k", "--kv-bf16", "--vision",
-                "--vision-max-image-pixels", "1000000", "--vision-max-media-tokens", "2048",
+                "--vision-max-image-pixels", "1000000", "--vision-max-decoded-bytes", "2000000",
             ],
             &[],
             None,
@@ -1197,7 +1213,7 @@ mod tests {
             ("admit_window_ms", "5"), ("fixed_depth", "4"), ("spec", "false"), ("batch_depth", "3"),
             ("batch_conf_stop", "0.5"), ("conf_stop", "0.6"), ("cum_stop", "0.1"), ("api_key_file", "/k"),
             ("kv_bf16", "true"), ("vision", "true"), ("vision_max_image_pixels", "1000000"),
-            ("vision_max_media_tokens", "2048"),
+            ("vision_max_decoded_bytes", "2000000"),
         ] {
             assert_eq!(r.str(name), want, "{name}");
         }

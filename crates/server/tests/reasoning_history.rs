@@ -7,8 +7,11 @@
 //! `reasoning` back got an empty think block for every earlier turn. These
 //! tests need the checkpoint's chat template and skip without it.
 
+mod common;
+
 use std::path::PathBuf;
 
+use dgx_server::api::{DefaultEffort, qwen4_prompt};
 use dgx_server::template::{ChatTemplate, messages_for_template};
 use serde_json::{Map, Value, json};
 
@@ -18,12 +21,22 @@ fn template() -> Option<ChatTemplate> {
     p.exists().then(|| ChatTemplate::from_file(&p).unwrap())
 }
 
+fn qwen4() -> bool {
+    common::qwen4(&dgx_model::default_checkpoint_dir().expect("a template was read"))
+}
+
 fn render(t: &ChatTemplate, assistant: Value) -> String {
     let messages = json!([
         {"role": "user", "content": "Find the port."},
         assistant,
         {"role": "tool", "tool_call_id": "call_a", "content": "port = 8080"},
     ]);
+    // Qwen4 does not use the checkpoint's template: its prompt is the encoder's segments.
+    if qwen4() {
+        let body = json!({"messages": messages, "chat_template_kwargs": {"enable_thinking": true, "preserve_thinking": true}});
+        let q = qwen4_prompt(&body, None, &Map::new(), DefaultEffort::default()).unwrap_or_else(|r| panic!("{}", r.message));
+        return q.segments.iter().map(|s| s.text.as_str()).collect();
+    }
     let msgs = messages_for_template(messages.as_array().unwrap());
     let mut kw = Map::new();
     kw.insert("add_generation_prompt".into(), json!(true));
@@ -49,7 +62,8 @@ fn resent_reasoning_field_renders_in_the_think_block() {
     let Some(t) = template() else { return eprintln!("no checkpoint; skipped") };
     let via_reasoning = render(&t, turn(json!({"reasoning": PLAN})));
     let via_content = render(&t, turn(json!({"reasoning_content": PLAN})));
-    assert!(via_reasoning.contains(&format!("<think>\n{PLAN}\n</think>")), "{via_reasoning}");
+    let block = if qwen4() { format!("<think>{PLAN}</think>") } else { format!("<think>\n{PLAN}\n</think>") };
+    assert!(via_reasoning.contains(&block), "{via_reasoning}");
     assert_eq!(via_reasoning, via_content, "reasoning and reasoning_content must render alike");
 }
 
@@ -57,6 +71,6 @@ fn resent_reasoning_field_renders_in_the_think_block() {
 fn no_reasoning_renders_an_empty_think_block() {
     let Some(t) = template() else { return eprintln!("no checkpoint; skipped") };
     let r = render(&t, turn(json!({})));
-    assert!(r.contains("<think>\n\n</think>"), "{r}");
+    assert!(r.contains(if qwen4() { "<think></think>" } else { "<think>\n\n</think>" }), "{r}");
     assert!(!r.contains(PLAN));
 }

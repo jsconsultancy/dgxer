@@ -116,6 +116,16 @@ pub fn py_strip(s: &str) -> &str {
     s.trim_matches(is_py_space)
 }
 
+/// Python's `str.lstrip()`.
+pub fn py_strip_start(s: &str) -> &str {
+    s.trim_start_matches(is_py_space)
+}
+
+/// Python's `str.rstrip()`.
+pub fn py_strip_end(s: &str) -> &str {
+    s.trim_end_matches(is_py_space)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,12 +171,29 @@ pub enum Py {
 }
 
 impl Py {
-    pub fn dict_set(items: &mut Vec<(String, Py)>, k: String, v: Py) {
-        if let Some(slot) = items.iter_mut().find(|(key, _)| *key == k) {
-            slot.1 = v;
-        } else {
-            items.push((k, v));
+    /// The object with these members as written: a repeated key keeps its first position and its last value. The time is
+    /// linear in the number of members.
+    fn dict(members: Vec<(String, Py)>) -> Py {
+        // For each member, the position of the first one with its key.
+        let (first, keys) = {
+            let mut seen = std::collections::HashMap::with_capacity(members.len());
+            let first: Vec<usize> = members.iter().enumerate().map(|(i, (k, _))| *seen.entry(k.as_str()).or_insert(i)).collect();
+            (first, seen.len())
+        };
+        if keys == members.len() {
+            return Py::Dict(members);
         }
+        let mut place = vec![0; members.len()];
+        let mut kept: Vec<(String, Py)> = Vec::with_capacity(keys);
+        for (i, (k, v)) in members.into_iter().enumerate() {
+            if first[i] == i {
+                place[i] = kept.len();
+                kept.push((k, v));
+            } else {
+                kept[place[first[i]]].1 = v;
+            }
+        }
+        Py::Dict(kept)
     }
 
     /// No inf or nan anywhere, in nested lists and dicts included.
@@ -238,11 +265,14 @@ impl Py {
 /// Python's `json.loads` (strict mode): `NaN`, `Infinity` and `-Infinity`
 /// accepted, control characters inside strings rejected, trailing data
 /// rejected. A lone surrogate escape becomes U+FFFD (Python would keep it).
+/// Objects and arrays nested deeper than [`MAX_DEPTH`] are rejected, because
+/// parsing, writing and dropping a value each recurse once a level.
 pub fn loads(s: &str) -> Option<Py> {
     let b = s.as_bytes();
     let mut p = Parser {
         b,
         i: 0,
+        depth: 0,
         #[cfg(test)]
         reference: false,
     };
@@ -252,9 +282,15 @@ pub fn loads(s: &str) -> Option<Py> {
     if p.i == b.len() { Some(v) } else { None }
 }
 
+/// The most objects and arrays inside each other that [`loads`] accepts. serde_json refuses a request body with this
+/// many, so the limit acts only on JSON text inside a string and on what the model writes.
+pub const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    /// Objects and arrays open at `i`.
+    depth: usize,
     /// Tests only: parse strings with the earlier character-by-character copy, as the reference for the
     /// semantic-equality tests.
     #[cfg(test)]
@@ -278,60 +314,14 @@ impl Parser<'_> {
     fn value(&mut self) -> Option<Py> {
         let c = *self.b.get(self.i)?;
         match c {
-            b'{' => {
-                self.i += 1;
-                let mut d = Vec::new();
-                self.ws();
-                if self.b.get(self.i) == Some(&b'}') {
-                    self.i += 1;
-                    return Some(Py::Dict(d));
+            b'{' | b'[' => {
+                if self.depth == MAX_DEPTH {
+                    return None;
                 }
-                loop {
-                    self.ws();
-                    if self.b.get(self.i) != Some(&b'"') {
-                        return None;
-                    }
-                    let k = self.string()?;
-                    self.ws();
-                    if self.b.get(self.i) != Some(&b':') {
-                        return None;
-                    }
-                    self.i += 1;
-                    self.ws();
-                    let v = self.value()?;
-                    Py::dict_set(&mut d, k, v);
-                    self.ws();
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b'}') => {
-                            self.i += 1;
-                            return Some(Py::Dict(d));
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                let mut a = Vec::new();
-                self.ws();
-                if self.b.get(self.i) == Some(&b']') {
-                    self.i += 1;
-                    return Some(Py::List(a));
-                }
-                loop {
-                    self.ws();
-                    a.push(self.value()?);
-                    self.ws();
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b']') => {
-                            self.i += 1;
-                            return Some(Py::List(a));
-                        }
-                        _ => return None,
-                    }
-                }
+                self.depth += 1;
+                let v = if c == b'{' { self.object() } else { self.array() };
+                self.depth -= 1;
+                v
             }
             b'"' => self.string().map(Py::Str),
             b'n' if self.lit("null") => Some(Py::Null),
@@ -345,6 +335,63 @@ impl Parser<'_> {
             }
             b'-' | b'0'..=b'9' => self.number(),
             _ => None,
+        }
+    }
+    /// An object, with `i` at its `{`.
+    fn object(&mut self) -> Option<Py> {
+        self.i += 1;
+        let mut d = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Some(Py::Dict(d));
+        }
+        loop {
+            self.ws();
+            if self.b.get(self.i) != Some(&b'"') {
+                return None;
+            }
+            let k = self.string()?;
+            self.ws();
+            if self.b.get(self.i) != Some(&b':') {
+                return None;
+            }
+            self.i += 1;
+            self.ws();
+            let v = self.value()?;
+            d.push((k, v));
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Some(Py::dict(d));
+                }
+                _ => return None,
+            }
+        }
+    }
+    /// An array, with `i` at its `[`.
+    fn array(&mut self) -> Option<Py> {
+        self.i += 1;
+        let mut a = Vec::new();
+        self.ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Some(Py::List(a));
+        }
+        loop {
+            self.ws();
+            a.push(self.value()?);
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Some(Py::List(a));
+                }
+                _ => return None,
+            }
         }
     }
     fn number(&mut self) -> Option<Py> {
@@ -607,10 +654,32 @@ mod py_tests {
         assert_eq!(loads(r#""😀""#).unwrap(), Py::Str("😀".into()));
     }
 
+    /// [`MAX_DEPTH`] levels parse, are written and dropped; one more is refused, and so is any larger number, with and
+    /// without the closing half. The small stack is that of a thread with little room left.
+    #[test]
+    fn deep_nesting_is_refused() {
+        let run = || {
+            for (open, close) in [("[", "]"), ("{\"a\": ", "}")] {
+                let nested = |n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+                let at_limit = loads(&nested(MAX_DEPTH)).expect("the limit itself is accepted");
+                assert_eq!(at_limit.dumps(), nested(MAX_DEPTH));
+                assert!(at_limit.is_finite());
+                drop(at_limit);
+                for n in [MAX_DEPTH + 1, 100_000] {
+                    assert_eq!(loads(&nested(n)), None, "{n} levels of {open}");
+                    assert_eq!(loads(&open.repeat(n)), None, "{n} levels of {open}, not closed");
+                }
+            }
+            // The limit counts levels, not values: many values beside each other are fine.
+            assert!(loads(&format!("[{}[]]", "[[]], ".repeat(1000))).is_some());
+        };
+        std::thread::Builder::new().stack_size(512 * 1024).spawn(run).expect("a thread").join().expect("no failure");
+    }
+
     /// loads with the earlier string parser (Parser::string_reference).
     fn loads_reference(s: &str) -> Option<Py> {
         let b = s.as_bytes();
-        let mut p = Parser { b, i: 0, reference: true };
+        let mut p = Parser { b, i: 0, depth: 0, reference: true };
         p.ws();
         let v = p.value()?;
         p.ws();
@@ -662,6 +731,40 @@ mod py_tests {
         let (small, large) = (body(4000), body(16000));
         let (ts, tl) = (best(&small), best(&large));
         assert!(tl <= 6.0 * ts.max(1e-4), "{} bytes {ts:.4} s, {} bytes {tl:.4} s: {:.1}x for a 4x body", small.len(), large.len(), tl / ts.max(1e-4));
+    }
+
+    /// One object with 40,000 keys, all different or all repeated, parses within 12 times the time of the same members in
+    /// objects of 8 keys (comparing each key with all earlier ones takes hundreds of times). Equal sizes keep the memory
+    /// caches out of the ratio; the two take turns, and the best of 5 runs counts, so that other work on the machine
+    /// does not decide the result.
+    #[test]
+    fn parse_time_is_linear_in_the_keys() {
+        const KEYS: usize = 40_000;
+        for different in [true, false] {
+            let members: Vec<String> = (0..KEYS).map(|i| format!("\"k{}\": {i}", if different { i } else { i % (KEYS / 2) })).collect();
+            let one = format!("{{{}}}", members.join(", "));
+            let many = format!("[{}]", members.chunks(8).map(|c| format!("{{{}}}", c.join(", "))).collect::<Vec<_>>().join(", "));
+            let time = |s: &str| -> f64 {
+                let t = std::time::Instant::now();
+                assert!(loads(s).is_some());
+                t.elapsed().as_secs_f64()
+            };
+            let (mut t1, mut tn) = (f64::INFINITY, f64::INFINITY);
+            for _ in 0..5 {
+                (t1, tn) = (t1.min(time(&one)), tn.min(time(&many)));
+            }
+            println!("different {different}: one object {t1:.4} s, objects of 8 keys {tn:.4} s, ratio {:.1}", t1 / tn);
+            assert!(t1 <= 12.0 * tn, "different {different}: one object {t1:.4} s, objects of 8 keys {tn:.4} s");
+        }
+    }
+
+    /// A repeated key keeps its first position and its last value, in small and in large objects.
+    #[test]
+    fn repeated_keys_keep_the_first_position_and_the_last_value() {
+        assert_eq!(loads(r#"{"a": 1, "b": 2, "a": 3, "c": 4, "b": 5, "a": 6}"#).unwrap().dumps(), r#"{"a": 6, "b": 5, "c": 4}"#);
+        let members: Vec<String> = (0..900).map(|i| format!("\"k{}\": {i}", i % 300)).collect();
+        let want: Vec<String> = (0..300).map(|i| format!("\"k{i}\": {}", i + 600)).collect();
+        assert_eq!(loads(&format!("{{{}}}", members.join(", "))).unwrap().dumps(), format!("{{{}}}", want.join(", ")));
     }
 
     /// Random JSON through serde_json's writer, and through a writer that escapes every non-ASCII

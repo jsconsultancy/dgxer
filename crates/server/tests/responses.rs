@@ -4,6 +4,8 @@
 //! generation_config.json (found as dgx_model::default_checkpoint_dir does,
 //! or `$DGX_CHECKPOINT`); without them each test returns early with a note.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +36,29 @@ impl Fixture {
     }
 }
 
+/// The checkpoint is Qwen4's, whose prompts and effort names differ ([`common::qwen4`]).
+fn qwen4() -> bool {
+    common::qwen4(&ckpt().expect("a fixture was made"))
+}
+
+/// The end of a prompt that leaves the think block closed, and of one that leaves it open.
+fn thinking_off_tail() -> &'static str {
+    if qwen4() { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }
+}
+
+fn thinking_on_tail() -> &'static str {
+    if qwen4() { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think>\n" }
+}
+
+/// An earlier answer in the history. Qwen4 writes no line breaks around the think block.
+fn earlier_answer(reasoning: &str, answer: &str) -> String {
+    match (qwen4(), reasoning) {
+        (true, _) => format!("<|im_start|>assistant\n<think>{reasoning}</think>{answer}<|im_end|>"),
+        (false, "") => format!("<|im_start|>assistant\n<think>\n\n</think>\n\n{answer}<|im_end|>"),
+        (false, _) => format!("<|im_start|>assistant\n<think>\n{reasoning}\n</think>\n\n{answer}<|im_end|>"),
+    }
+}
+
 /// A server whose mock emits `reply` (encoded with the tokenizer, so
 /// `</think>` and `<tool_call>` become their single tokens) for every request
 /// and records the prompt it was given.
@@ -48,7 +73,7 @@ fn fixture(reply: &str) -> Option<Fixture> {
         ids.clone()
     }));
     let engine = dgx_server::mock_engine(&tok, mode, Duration::ZERO).unwrap();
-    let state = dgx_server::app_state(&d, engine, "qwen3.8-flash-next", 262_144).unwrap();
+    let state = common::app_state_thinking_off(&d, engine, "qwen3.8-flash-next", 262_144).unwrap();
     Some(Fixture { app: dgx_server::api::router(state), tok, prompt })
 }
 
@@ -154,7 +179,7 @@ async fn text_reply_has_the_responses_shape() {
     assert!(p.contains("<|im_start|>system\nYou are terse.<|im_end|>"), "{p}");
     assert!(p.contains("<|im_start|>user\nReply with: ready<|im_end|>"), "{p}");
     // Thinking off (the server default) unless an effort asks for it.
-    assert!(p.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{p}");
+    assert!(p.ends_with(thinking_off_tail()), "{p}");
 }
 
 #[tokio::test]
@@ -171,9 +196,10 @@ async fn multi_turn_input_items() {
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
     assert!(p.contains("<|im_start|>system\nTop rules.\n\nDev note.<|im_end|>"), "{p}");
-    assert_eq!(p.matches("<|im_start|>system").count(), 1, "{p}");
+    // Qwen4's effort line is a system turn of its own, before the request's.
+    assert_eq!(p.matches("<|im_start|>system").count(), if qwen4() { 2 } else { 1 }, "{p}");
     assert!(p.contains("<|im_start|>user\nfirst\n\nquestion<|im_end|>"), "{p}");
-    assert!(p.contains("<|im_start|>assistant\n<think>\n\n</think>\n\nPrior answer.<|im_end|>"), "{p}");
+    assert!(p.contains(&earlier_answer("", "Prior answer.")), "{p}");
     assert!(p.contains("<|im_start|>user\nMid note.<|im_end|>\n<|im_start|>user\nsecond<|im_end|>"), "{p}");
 }
 
@@ -213,8 +239,15 @@ async fn function_call_round_trip() {
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
     let want_assistant = "<|im_start|>assistant\n<think>\nThe user wants the file.\n</think>\n\nI'll read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    // Qwen4 also writes no line break before the call, and gives the tool result a turn of its own.
+    let (want_assistant, result) = if qwen4() {
+        ("<|im_start|>assistant\n<think>The user wants the file.</think>I'll read it.<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call><|im_end|>",
+         "<|im_start|>tool\nprint('hi')\n<|im_end|>\n<|im_start|>user\nNow summarize.<|im_end|>")
+    } else {
+        (want_assistant, "<|im_start|>user\n<tool_response>\nprint('hi')\n</tool_response><|im_end|>\n<|im_start|>user\nNow summarize.<|im_end|>")
+    };
     assert!(p.contains(want_assistant), "{p}");
-    assert!(p.contains("<|im_start|>user\n<tool_response>\nprint('hi')\n</tool_response><|im_end|>\n<|im_start|>user\nNow summarize.<|im_end|>"), "{p}");
+    assert!(p.contains(result), "{p}");
 
     // tool_choice none: no function_call items.
     let body = json!({"model": "m", "tools": tools(), "tool_choice": "none", "input": "x"});
@@ -285,7 +318,13 @@ async fn tools_of_other_types_are_left_out() {
 async fn reasoning_effort_maps_like_the_chat_api() {
     let Some(f) = fixture("ok") else { return };
     let instruction = |level: &str| format!("Reasoning effort is set to {level}.");
-    for (effort, level) in [("low", Some("low")), ("medium", None), ("high", Some("xhigh")), ("xhigh", Some("xhigh")), ("max", Some("xhigh")), ("minimal", Some("low"))] {
+    // Each model's own table of effort names. Qwen4 reads "medium" as its level "high".
+    let levels = if qwen4() {
+        [("low", Some("low")), ("medium", Some("high")), ("high", Some("high")), ("xhigh", Some("xhigh")), ("max", Some("xhigh")), ("minimal", Some("low"))]
+    } else {
+        [("low", Some("low")), ("medium", None), ("high", Some("xhigh")), ("xhigh", Some("xhigh")), ("max", Some("xhigh")), ("minimal", Some("low"))]
+    };
+    for (effort, level) in levels {
         let body = json!({"model": "m", "input": "hi", "reasoning": {"effort": effort, "summary": "auto"}, "max_output_tokens": 8});
         let (s, r) = post(&f.app, body).await;
         assert_eq!(s, StatusCode::OK, "effort {effort}: {r}");
@@ -295,7 +334,7 @@ async fn reasoning_effort_maps_like_the_chat_api() {
             None => assert!(!p.contains("Reasoning effort is set to"), "{effort}: {p}"),
             Some(l) => assert!(p.contains(&instruction(l)), "{effort} -> {l}: {p}"),
         }
-        assert!(p.ends_with("<think>\n"), "{effort}: an effort turns thinking on");
+        assert!(p.ends_with(thinking_on_tail()), "{effort}: an effort turns thinking on");
         let chat = json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": effort, "max_tokens": 4});
         let (s, r) = post_raw(&f.app, "/v1/chat/completions", chat.to_string()).await;
         assert_eq!(s, StatusCode::OK, "chat effort {effort}: {r}");
@@ -303,7 +342,7 @@ async fn reasoning_effort_maps_like_the_chat_api() {
     }
     let (s, _) = post(&f.app, json!({"model": "m", "input": "hi", "reasoning": {"effort": "none"}})).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(f.last_prompt().ends_with("<think>\n\n</think>\n\n"), "effort none turns thinking off");
+    assert!(f.last_prompt().ends_with(thinking_off_tail()), "effort none turns thinking off");
     let (s, r) = post(&f.app, json!({"model": "m", "input": "hi", "reasoning": {"effort": "extreme"}})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
     assert!(r["error"]["message"].as_str().unwrap().contains("reasoning.effort"), "{r}");
@@ -337,13 +376,13 @@ async fn reasoning_comes_back_as_a_reasoning_item() {
     let (s, r) = post(&f.app, body).await;
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
-    assert!(p.contains("<|im_start|>assistant\n<think>\nLet me think.\n</think>\n\nAnswer.<|im_end|>"), "{p}");
+    assert!(p.contains(&earlier_answer("Let me think.", "Answer.")), "{p}");
     let foreign = json!({"type": "reasoning", "id": "rs_x", "summary": [], "encrypted_content": "gAAAAABfake"});
     let body = json!({"model": "m", "input": [{"role": "user", "content": "q"}, foreign, out[1].clone(), {"role": "user", "content": "more"}]});
     let (s, _) = post(&f.app, body).await;
     assert_eq!(s, StatusCode::OK);
     let p = f.last_prompt();
-    assert!(p.contains("<|im_start|>assistant\n<think>\n\n</think>\n\nAnswer.<|im_end|>") && !p.contains("gAAAA"), "{p}");
+    assert!(p.contains(&earlier_answer("", "Answer.")) && !p.contains("gAAAA"), "{p}");
 }
 
 #[tokio::test]
@@ -458,7 +497,7 @@ async fn stream_emits_the_event_sequence() {
     assert!(u["output_tokens"].as_u64().unwrap() > 10, "{u}");
     assert!(u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap() > 0, "{u}");
     assert_eq!(u["total_tokens"].as_u64(), Some(u["input_tokens"].as_u64().unwrap() + u["output_tokens"].as_u64().unwrap()));
-    assert!(f.last_prompt().ends_with("<|im_start|>assistant\n<think>\n"), "thinking on");
+    assert!(f.last_prompt().ends_with(thinking_on_tail()), "thinking on");
 }
 
 #[tokio::test]
@@ -477,7 +516,7 @@ async fn stateful_and_unknown_requests_are_rejected() {
         ("tool type", json!({"model": "m", "input": "hi", "tools": [{"type": 5}]}).to_string(), "tools.0.type"),
         ("function under a wrong type", json!({"model": "m", "input": "hi", "tools": [{"type": "funtion", "name": "f", "parameters": {"type": "object"}}]}).to_string(), "tools.0.type"),
         ("function without a name", json!({"model": "m", "input": "hi", "tools": [{"type": "web_search"}, {"type": "function"}]}).to_string(), "tools.1.name"),
-        ("unknown part", json!({"model": "m", "input": [{"role": "user", "content": [{"type": "input_video", "url": "x"}]}]}).to_string(), "input_video"),
+        ("unknown part", json!({"model": "m", "input": [{"role": "user", "content": [{"type": "input_hologram", "url": "x"}]}]}).to_string(), "input_hologram"),
         ("bad role", json!({"model": "m", "input": [{"role": "tool", "content": "x"}]}).to_string(), "role"),
         ("prefill", json!({"model": "m", "input": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]}).to_string(), "prefill"),
         ("no input", json!({"model": "m"}).to_string(), "input"),
@@ -511,7 +550,9 @@ async fn images_and_files_become_notes() {
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
     assert!(p.contains("<|im_start|>user\nLook:\n\n[image omitted: this server's model reads text only]<|im_end|>"), "{p}");
-    assert!(p.contains("<tool_response>\nContents:\n\n[file omitted: this server's model reads text only]\n</tool_response>"), "{p}");
+    let result = "Contents:\n\n[file omitted: this server's model reads text only]";
+    let result = if qwen4() { format!("<|im_start|>tool\n{result}\n<|im_end|>") } else { format!("<tool_response>\n{result}\n</tool_response>") };
+    assert!(p.contains(&result), "{p}");
     assert!(p.contains("<|im_start|>user\n[file omitted: this server's model reads text only]\n\nAnd this?<|im_end|>"), "{p}");
     assert!(!p.contains("<|image_pad|>") && !p.contains("<|vision_start|>"), "{p}");
 }

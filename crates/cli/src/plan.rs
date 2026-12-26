@@ -412,6 +412,60 @@ fn canonical_or(p: &str) -> String {
     std::fs::canonicalize(p).map(|c| c.display().to_string()).unwrap_or_else(|_| p.to_string())
 }
 
+/// Whether the recipe's `vision` setting, or the value of DGX_VISION that reaches its server, turns image input on.
+pub fn image_input_asked(r: &Resolved, variable: Option<&str>) -> bool {
+    let on = |v: &str| matches!(v, "true" | "1");
+    r.serve().iter().any(|(k, v)| *k == "vision" && (v.as_bool() == Some(true) || v.as_str().is_some_and(on))) || variable.is_some_and(on)
+}
+
+/// The server command of `p` as `--check-memory`, reading its settings from `toml`: the serve binary, or the image
+/// without the GPU, with `seccomp` as its profile. The server then prints what its start check asks for.
+pub fn memory_check_cmd(p: &StartPlan, toml: &Path, seccomp: &Path) -> Cmd {
+    let planned = p.serve_toml_path.display().to_string();
+    let c = p.check.as_ref().unwrap_or(&p.cmd);
+    let mut argv: Vec<String> = (c.argv.iter().filter(|a| *a != "--print-config"))
+        .map(|a| {
+            if *a == planned {
+                toml.display().to_string()
+            } else if *a == format!("{planned}:{C_SERVE_TOML}:ro") {
+                format!("{}:{C_SERVE_TOML}:ro", toml.display())
+            } else if a.starts_with("seccomp=") {
+                format!("seccomp={}", seccomp.display())
+            } else {
+                a.clone()
+            }
+        })
+        .chain(["--check-memory".to_string()])
+        .collect();
+    // A question pulls no image.
+    if p.check.is_some() {
+        argv.splice(2..2, ["--pull".to_string(), "never".to_string()]);
+    }
+    Cmd { env: c.env.clone(), argv }
+}
+
+/// The bytes a `--check-memory` run asks of MemAvailable. None when it printed none: image input is off.
+pub fn memory_needed(printed: &str) -> Option<u64> {
+    printed.lines().find_map(|l| l.strip_prefix("memory_needed_bytes = ")?.trim().parse().ok())
+}
+
+/// What a `--check-memory` run says its server's start would say now. None when it printed none: the start fits.
+pub fn memory_refusal(printed: &str) -> Option<String> {
+    let lines: Vec<&str> = printed.lines().filter_map(|l| l.strip_prefix("memory_refusal = ")).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// What a failed `--check-memory` run said, on one line: from its `Error:` line on, so that the causes under it come
+/// with it; without one, its last line.
+pub fn memory_check_failure(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return "it failed and said nothing".into();
+    }
+    let from = lines.iter().position(|l| l.starts_with("Error: ")).unwrap_or(lines.len() - 1);
+    lines[from..].join(" ")
+}
+
 /// The start plan for `backend`. `weights_env` is the parsed `<prepare.out>/weights.env`, or None to show
 /// placeholders (dry run before the prepare step).
 pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Option<&BTreeMap<String, String>>, image: &str) -> Result<StartPlan> {
@@ -807,6 +861,51 @@ mod tests {
             "tools/prepare-weights.sh --checkpoint qwen4 --revision 8e5a3e908c39c939720386f56dccabdcc4da79d1 --image dgxer:dev \
              --out /data/dgxer-weights-qwen4"
         );
+    }
+
+    /// With image input off `doctor` asks the server nothing, and its memory line is the recipe's.
+    #[test]
+    fn no_recipe_turns_image_input_on() {
+        let s = Store::load(None).unwrap();
+        for name in ["qwen38", "qwen38-nvfp4", "qwen4", "qwen4-1m", "qwen4-bf16", "qwen4-fp4local"] {
+            let mut r = s.resolve(name).unwrap();
+            assert!(!image_input_asked(&r, None) && !image_input_asked(&r, Some("0")), "{name}");
+            assert!(image_input_asked(&r, Some("1")), "{name}");
+            r.set("serve.vision=true").unwrap();
+            assert!(image_input_asked(&r, None), "{name}");
+        }
+    }
+
+    /// `doctor`'s memory question is the start's own command without the GPU, on settings and a profile it wrote aside.
+    #[test]
+    fn the_memory_check_runs_the_server_without_the_gpu() {
+        let s = Store::load(None).unwrap();
+        let mut r = s.resolve("qwen4").unwrap();
+        r.set("serve.vision=true").unwrap();
+        let ctx = Context { repo: PathBuf::from("/repo"), env: &env, serve_bin: None, look: &free };
+        let we = parse_weights_env("MODEL_HOST=/hub/m\nMODEL_REV=8e5a3e908c39c939720386f56dccabdcc4da79d1\nPACKED=/w/pack/q.dgxw\n").unwrap();
+        let (toml, seccomp) = (Path::new("/tmp/d/serve.toml"), Path::new("/tmp/d/seccomp.json"));
+
+        let p = start_plan(&r, &ctx, Backend::Container, Some(&we), "dgxer:dev").unwrap();
+        assert!(p.serve_toml.contains("vision = true"), "{}", p.serve_toml);
+        let line = memory_check_cmd(&p, toml, seccomp).shell();
+        assert!(line.starts_with("docker run --pull never --rm --runtime runc -e NVIDIA_VISIBLE_DEVICES=void "), "{line}");
+        assert!(line.contains("-v /tmp/d/serve.toml:/etc/dgxer/serve.toml:ro") && line.contains("seccomp=/tmp/d/seccomp.json"), "{line}");
+        assert!(line.ends_with("--config /etc/dgxer/serve.toml --check-memory") && !line.contains("--gpus"), "{line}");
+
+        let p = start_plan(&r, &ctx, Backend::Native, Some(&we), "").unwrap();
+        assert_eq!(memory_check_cmd(&p, toml, seccomp).argv, ["dgx-serve-cuda-qwen4", "--config", "/tmp/d/serve.toml", "--check-memory"]);
+
+        assert_eq!(memory_needed("memory_needed_bytes = 123456789\n"), Some(123_456_789));
+        assert_eq!(memory_needed(""), None);
+        let printed = "memory_needed_bytes = 9\nmemory_refusal = not enough\nmemory_refusal = To get room:\nmemory_refusal = kv_tokens = 640  # gives 1.0 GiB\n";
+        assert_eq!(memory_needed(printed), Some(9));
+        assert_eq!(memory_refusal(printed).unwrap(), "not enough\nTo get room:\nkv_tokens = 640  # gives 1.0 GiB");
+        assert_eq!(memory_refusal("memory_needed_bytes = 9\n"), None);
+        let said = "dgx-serve-cuda: config: 99 settings\nError: checkpoint shapes\n\nCaused by:\n    hidden_size is 2560, built for 2048\n";
+        assert_eq!(memory_check_failure(said), "Error: checkpoint shapes Caused by: hidden_size is 2560, built for 2048");
+        assert_eq!(memory_check_failure("a line\nthe last\n"), "the last");
+        assert_eq!(memory_check_failure(""), "it failed and said nothing");
     }
 
     /// The image's build fingerprint label must equal the recipe's: a missing or different value is refused.

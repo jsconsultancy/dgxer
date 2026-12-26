@@ -2,6 +2,8 @@
 //! against `tests/data/mtp_ref.bin`, a fixture computed from the real MTP
 //! weights (see crates/TEST-FIXTURES.md).
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -13,7 +15,7 @@ use dgx_model::{CheckpointIndex, default_checkpoint_dir};
 use dgx_spec::mtp::*;
 use dgx_spec::sample::{MAX_CAND, MODE_GREEDY, MODE_LIST, SampleRow, SampleSeq};
 
-const H: usize = 2560;
+const H: usize = dgx_shapes::HIDDEN;
 const EPS: f32 = 1e-6;
 
 // ---- fixture -------------------------------------------------------------------
@@ -141,7 +143,7 @@ fn lin(blocks: u32, threads: u32) -> LaunchConfig {
 
 // ---- pre-fc, fc, combine ------------------------------------------------------------
 
-/// gemv_pack_fp8 of a BF16 [rows][2560] weight; returns (codes, scales, strips).
+/// gemv_pack_fp8 of a BF16 [rows][H] weight; returns (codes, scales, strips).
 fn pack_fp8(e: &Env, w: &[u16], rows: usize) -> (DeviceBuffer<u8>, DeviceBuffer<f32>, usize) {
     let strips = dense::strips(rows);
     let wd = zeros::<u8>(&e.ctx, dense::packed_bytes(strips, H));
@@ -220,24 +222,7 @@ fn fp8_experts_match_reference() {
     let distinct = fx["ex.distinct"].get::<i32>();
     let ids = fx["ex.ids"].get::<i32>();
     let rows = fx["ex.ids"].shape[0];
-    // Checkpoint bytes per expert (gate, up, down weights and scales), padded to 256.
-    let stride = (3 * 640 * 2560 + 3 * 5 * 20 * 2usize).next_multiple_of(256);
-
-    // The checkpoint bytes of the distinct experts, back to back.
-    let mut region = vec![0u8; distinct.len() * stride];
-    for (slot, &x) in distinct.iter().enumerate() {
-        let p = format!("mtp.layers.0.mlp.experts.{x}.");
-        let mut at = slot * stride;
-        for t in ["gate_proj.weight", "up_proj.weight", "down_proj.weight", "gate_proj.weight_scale_inv", "up_proj.weight_scale_inv", "down_proj.weight_scale_inv"] {
-            let b = e.tensor(&format!("{p}{t}"));
-            region[at..at + b.len()].copy_from_slice(&b);
-            at += b.len();
-        }
-    }
-    let src = upload(&e.ctx, &region);
-    let packed = zeros::<u8>(&e.ctx, distinct.len() * dgx_moe::SHARED_BYTES);
-    let (d, s, n, st) = (packed.device_ptr(), src.device_ptr(), distinct.len() as i32, stride as i64);
-    e.launch(names::MTP_PACK_EXPERTS, lin(48 * 8, 256), &mut args![d, s, n, st]);
+    let packed = common::pack(&e.ctx, &e.module, &e.stream, &e.idx, &distinct.iter().map(|&x| x as usize).collect::<Vec<_>>());
 
     // Routing in slot ids; the shared expert gets weight 0 (zero weights).
     let slot_of: HashMap<i32, i32> = distinct.iter().enumerate().map(|(i, &x)| (x, i as i32)).collect();
@@ -258,7 +243,7 @@ fn fp8_experts_match_reference() {
     let mut got = vec![0f32; rows * H];
     scratch.out.copy_to_host(&mut got).unwrap();
     let (_, _, rel) = compare(&got, &fx["ex.out"].get::<f32>());
-    eprintln!("experts: {rows} rows x 10 of {} FP8 experts, rel L2 {rel:.2e}", distinct.len());
+    eprintln!("experts: {rows} rows x {} of {} FP8 experts, rel L2 {rel:.2e}", dgx_shapes::TOPK, distinct.len());
     assert!(rel < 5e-3);
 }
 

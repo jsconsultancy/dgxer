@@ -13,15 +13,15 @@ use common::*;
 use dgx_gpu::{Context, LaunchConfig, Module, Stream, args};
 use dgx_kernels::names;
 
-const NQ: usize = 24;
-const NKV: usize = 2;
-const HD: usize = 256;
+const NQ: usize = dgx_shapes::NQ;
+const NKV: usize = dgx_shapes::NKV;
+const HD: usize = dgx_shapes::HEAD_DIM;
 const IH: usize = 4;
 const ID: usize = 128;
 const PAGE: usize = 64;
 const CK_PER_PAGE: usize = 16;
 const TOPK: usize = 512;
-const PROJ_W: usize = 13952;
+const PROJ_W: usize = NQ * 2 * HD + 2 * NKV * HD + IH * ID + ID; // 13952 for Qwen3.8, 9856 for Qwen4
 const S_KV: u32 = 1;
 const S_CK: u32 = 2;
 const S_IQ: u32 = 3;
@@ -103,7 +103,7 @@ struct Run {
 }
 
 /// Runs score, top-k and attention over the fixture's prompt; returns per-row
-/// masks [T][mask_words] and outputs [T][24 * 256], plus milliseconds.
+/// masks [T][mask_words] and outputs [T][NQ * HD], plus milliseconds.
 fn run(env: &Run, fx: &Fixture, ix16: bool, kv16: bool) -> (Vec<u32>, usize, Vec<u16>, f64) {
     let (m, w, o, ms) = run_at(env, fx.t, fx.pos0, fx.sid, fx.k_scale, fx.v_scale, ix16, kv16);
     (m, w, o, ms[3])

@@ -5,6 +5,8 @@
 //! dgx_model::default_checkpoint_dir does, or `$DGX_CHECKPOINT`); without
 //! them each test returns early with a note.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +39,20 @@ impl Fixture {
     }
 }
 
+/// The checkpoint is Qwen4's, whose prompts and effort names differ ([`common::qwen4`]).
+fn qwen4() -> bool {
+    common::qwen4(&ckpt().expect("a fixture was made"))
+}
+
+/// The end of a prompt that leaves the think block closed, and of one that leaves it open.
+fn thinking_off_tail() -> &'static str {
+    if qwen4() { "<|im_start|>assistant\n<think></think>" } else { "<|im_start|>assistant\n<think>\n\n</think>\n\n" }
+}
+
+fn thinking_on_tail() -> &'static str {
+    if qwen4() { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think>\n" }
+}
+
 /// A server whose mock emits `reply` (encoded with the tokenizer, so
 /// `</think>` and `<tool_call>` become their single tokens) for every request
 /// and records the prompt it was given.
@@ -55,7 +71,7 @@ fn fixture_len(reply: &str, max_model_len: usize) -> Option<Fixture> {
         ids.clone()
     }));
     let engine = dgx_server::mock_engine(&tok, mode, Duration::ZERO).unwrap();
-    let state = dgx_server::app_state(&d, engine, "qwen3.8-flash-next", max_model_len).unwrap();
+    let state = common::app_state_thinking_off(&d, engine, "qwen3.8-flash-next", max_model_len).unwrap();
     Some(Fixture { app: dgx_server::api::router(state), tok, prompt })
 }
 
@@ -141,7 +157,7 @@ async fn text_reply_has_the_messages_shape() {
     assert!(p.contains("<|im_start|>system\nYou are terse.<|im_end|>"), "{p}");
     assert!(p.contains("<|im_start|>user\nReply with: ready<|im_end|>"), "{p}");
     // Thinking off (the server default) unless asked for.
-    assert!(p.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{p}");
+    assert!(p.ends_with(thinking_off_tail()), "{p}");
 }
 
 #[tokio::test]
@@ -156,6 +172,28 @@ async fn stop_sequence_and_max_tokens() {
     let (_, r) = post(&f.app, "/v1/messages", body).await;
     assert_eq!(r["stop_reason"], "max_tokens");
     assert_eq!(r["usage"]["output_tokens"], 2);
+}
+
+/// An answer that the end of the context cuts, because the request asked for more tokens than there was room, says so. One
+/// that ends at the request's own limit says `max_tokens`, also when that limit is exactly the room.
+#[tokio::test]
+async fn the_end_of_the_context_has_its_own_stop_reason() {
+    let ask = |max: usize, stream: bool| json!({"model": "m", "max_tokens": max, "stream": stream, "messages": [{"role": "user", "content": "days"}]});
+    let Some(f) = fixture("Monday\nTuesday\nWednesday\n") else { return eprintln!("no checkpoint; skipped") };
+    let (_, r) = post(&f.app, "/v1/messages", ask(1, false)).await;
+    let prompt = r["usage"]["input_tokens"].as_u64().unwrap() as usize;
+    let f = fixture_len("Monday\nTuesday\nWednesday\n", prompt + 3).unwrap();
+    for (max, want) in [(2, "max_tokens"), (3, "max_tokens"), (4, "model_context_window_exceeded"), (128_000, "model_context_window_exceeded")] {
+        let (s, r) = post(&f.app, "/v1/messages", ask(max, false)).await;
+        assert_eq!((s, &r["stop_reason"]), (StatusCode::OK, &json!(want)), "max_tokens {max}: {r}");
+        assert_eq!(r["usage"]["output_tokens"], max.min(3), "max_tokens {max}");
+        let (_, raw) = post_raw(&f.app, "/v1/messages", ask(max, true).to_string()).await;
+        assert!(raw.contains(&format!("\"stop_reason\":\"{want}\"")), "max_tokens {max}: {raw}");
+    }
+    // An answer that ends by itself is not cut, whatever the request asked for.
+    let f = fixture_len("Hi", prompt + 3).unwrap();
+    let (_, r) = post(&f.app, "/v1/messages", ask(128_000, false)).await;
+    assert_eq!(r["stop_reason"], "end_turn", "{r}");
 }
 
 #[tokio::test]
@@ -196,9 +234,19 @@ async fn tool_use_then_tool_result_round_trip() {
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
     let want_assistant = "<|im_start|>assistant\n<think>\nThe user wants the file.\n</think>\n\nI'll read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    // Qwen4 writes no line breaks around the think block or before the call, and gives each tool result a turn.
+    let (want_assistant, first_result, last_result) = if qwen4() {
+        ("<|im_start|>assistant\n<think>The user wants the file.</think>I'll read it.<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=max_lines>\n20\n</parameter>\n</function>\n</tool_call><|im_end|>",
+         "<|im_start|>tool\nprint('hi')\n\n[image omitted",
+         "<|im_start|>tool\nError: no such file\n<|im_end|>\n<|im_start|>user\nNow summarize.<|im_end|>")
+    } else {
+        (want_assistant,
+         "<|im_start|>user\n<tool_response>\nprint('hi')\n\n[image omitted",
+         "<tool_response>\nError: no such file\n</tool_response><|im_end|>\n<|im_start|>user\nNow summarize.<|im_end|>")
+    };
     assert!(p.contains(want_assistant), "{p}");
-    assert!(p.contains("<|im_start|>user\n<tool_response>\nprint('hi')\n\n[image omitted"), "{p}");
-    assert!(p.contains("<tool_response>\nError: no such file\n</tool_response><|im_end|>\n<|im_start|>user\nNow summarize.<|im_end|>"), "{p}");
+    assert!(p.contains(first_result), "{p}");
+    assert!(p.contains(last_result), "{p}");
 
     // tool_choice none suppresses calls; tool forces the named call (through
     // the grammar, with a script that is the bare call).
@@ -297,14 +345,20 @@ async fn stream_emits_the_event_sequence() {
     let md = &ev.iter().find(|(n, _)| n == "message_delta").unwrap().1;
     assert_eq!(md["delta"]["stop_reason"], "tool_use");
     assert!(md["usage"]["output_tokens"].as_u64().unwrap() > 10);
-    assert!(f.last_prompt().ends_with("<|im_start|>assistant\n<think>\n"), "thinking enabled");
+    assert!(f.last_prompt().ends_with(thinking_on_tail()), "thinking enabled");
 }
 
 #[tokio::test]
 async fn effort_levels_are_accepted_on_both_apis() {
     let Some(f) = fixture("ok") else { return };
     let instruction = |level: &str| format!("Reasoning effort is set to {level}.");
-    for (effort, level) in [("low", Some("low")), ("medium", None), ("high", Some("xhigh")), ("xhigh", Some("xhigh")), ("max", Some("xhigh")), ("minimal", Some("low"))] {
+    // Each model's own table of effort names. Qwen4 reads "medium" as its level "high".
+    let levels = if qwen4() {
+        [("low", Some("low")), ("medium", Some("high")), ("high", Some("high")), ("xhigh", Some("xhigh")), ("max", Some("xhigh")), ("minimal", Some("low"))]
+    } else {
+        [("low", Some("low")), ("medium", None), ("high", Some("xhigh")), ("xhigh", Some("xhigh")), ("max", Some("xhigh")), ("minimal", Some("low"))]
+    };
+    for (effort, level) in levels {
         // Anthropic: output_config.effort with adaptive thinking.
         let body = json!({"model": "claude-opus-4-5", "max_tokens": 8, "thinking": {"type": "adaptive"}, "output_config": {"effort": effort},
                           "messages": [{"role": "user", "content": "hi"}]});
@@ -316,7 +370,7 @@ async fn effort_levels_are_accepted_on_both_apis() {
             None => assert!(!p.contains("Reasoning effort is set to"), "{effort}: {p}"),
             Some(l) => assert!(p.contains(&instruction(l)), "{effort} -> {l}: {p}"),
         }
-        assert!(p.ends_with("<think>\n"), "{effort}: thinking on");
+        assert!(p.ends_with(thinking_on_tail()), "{effort}: thinking on");
         // OpenAI: reasoning_effort.
         let body = json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": effort, "max_tokens": 4});
         let (s, r) = post(&f.app, "/v1/chat/completions", body).await;
@@ -328,14 +382,21 @@ async fn effort_levels_are_accepted_on_both_apis() {
                       "messages": [{"role": "user", "content": "hi"}]});
     let (s, _) = post(&f.app, "/v1/messages", body).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(f.last_prompt().ends_with("<think>\n\n</think>\n\n"));
-    // An effort alone does not turn thinking on; thinking disabled stays off.
+    assert!(f.last_prompt().ends_with(thinking_off_tail()));
+    // Qwen3.8: an effort alone does not turn thinking on, and thinking disabled stays off. Qwen4: an effort with no
+    // thinking field asks for thinking, and one beside thinking disabled is a conflict.
     for thinking in [Value::Null, json!({"type": "disabled"})] {
         let body = json!({"model": "m", "max_tokens": 8, "thinking": thinking, "output_config": {"effort": "high"},
                           "messages": [{"role": "user", "content": "hi"}]});
-        let (s, _) = post(&f.app, "/v1/messages", body).await;
-        assert_eq!(s, StatusCode::OK);
-        assert!(f.last_prompt().ends_with("<think>\n\n</think>\n\n"), "{thinking}");
+        let (s, r) = post(&f.app, "/v1/messages", body).await;
+        if qwen4() && !thinking.is_null() {
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
+            assert_eq!(r["error"]["type"], "invalid_request_error");
+            continue;
+        }
+        assert_eq!(s, StatusCode::OK, "{r}");
+        let tail = if qwen4() { thinking_on_tail() } else { thinking_off_tail() };
+        assert!(f.last_prompt().ends_with(tail), "{thinking}");
     }
     let body = json!({"model": "m", "max_tokens": 8, "output_config": {"effort": "extreme"}, "messages": [{"role": "user", "content": "hi"}]});
     let (s, r) = post(&f.app, "/v1/messages", body).await;
@@ -384,7 +445,8 @@ async fn system_role_messages_are_accepted() {
     assert_eq!(s, StatusCode::OK, "{r}");
     let p = f.last_prompt();
     assert!(p.contains("Top rules.\n\nLead note."), "{p}");
-    assert_eq!(p.matches("<|im_start|>system").count(), 1, "{p}");
+    // Qwen4's effort line is a system turn of its own, before the request's.
+    assert_eq!(p.matches("<|im_start|>system").count(), if qwen4() { 2 } else { 1 }, "{p}");
     assert!(p.contains("<|im_start|>user\nMid note.<|im_end|>"), "{p}");
     let (first, mid) = (p.find("first").unwrap(), p.find("Mid note.").unwrap());
     assert!(first < mid && mid < p.find("second").unwrap(), "{p}");
@@ -499,6 +561,42 @@ async fn the_usable_context_is_the_edge_on_every_route() {
     }
 }
 
+/// A request far above the context is refused without tokenizing all of it, on every route; counting still counts all.
+#[tokio::test]
+async fn a_prompt_far_above_the_context_is_refused_early() {
+    const USABLE: usize = 10_000;
+    let Some(f) = fixture_len("ok", USABLE) else { return eprintln!("no checkpoint; skipped") };
+    // 12 MB, about 3 million tokens.
+    let text = "one line of a long log file with some words\n".repeat(280_000);
+    let messages = json!([{"role": "user", "content": text}]);
+    // The first number after `before`: the count that the refusal names.
+    let count = |r: &Value, before: &str, after: &str| -> usize {
+        let m = r["error"]["message"].as_str().unwrap_or_default();
+        let part = m.split(before).nth(1).and_then(|m| m.split(after).next()).unwrap_or_else(|| panic!("{m}"));
+        part.trim().parse().unwrap_or_else(|_| panic!("{m}"))
+    };
+    let (s, r) = post(&f.app, "/v1/messages/count_tokens", json!({"model": "m", "messages": messages})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let all = r["input_tokens"].as_u64().unwrap() as usize;
+    assert!(all > 2_000_000, "{all}");
+    for (path, body, before, after) in [
+        ("/v1/messages", json!({"model": "m", "max_tokens": 1, "messages": messages}), "prompt is too long:", "tokens"),
+        ("/v1/chat/completions", json!({"max_tokens": 1, "messages": messages}), "your request has", "input tokens"),
+        ("/tokenize", json!({"messages": messages}), "your request has", "input tokens"),
+        ("/v1/responses", json!({"max_output_tokens": 1, "input": text}), "your request has", "input tokens"),
+    ] {
+        let (s, r) = post(&f.app, path, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{path}");
+        let read = count(&r, before, after);
+        assert!(read >= USABLE && read < all / 4, "{path}: {read} of {all} tokens");
+    }
+    let (s, _) = post(&f.app, "/v1/completions", json!({"prompt": text, "max_tokens": 1})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // The server still answers, large requests included: every turn was given back.
+    let (s, r) = post(&f.app, "/v1/messages", json!({"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "x"}]})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+}
+
 #[tokio::test]
 async fn output_format_json_schema_is_enforced() {
     let Some(f) = fixture("not json at all") else { return };
@@ -547,7 +645,7 @@ async fn openai_effort_none_reaches_the_template() {
     let body = json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none", "max_tokens": 4});
     let (s, _) = post(&f.app, "/v1/chat/completions", body).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(f.last_prompt().ends_with("<think>\n\n</think>\n\n"));
+    assert!(f.last_prompt().ends_with(thinking_off_tail()));
     // Thinking forced on with effort none: the template rejects it (HTTP 400).
     let body = json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none", "max_tokens": 4,
                       "chat_template_kwargs": {"enable_thinking": true}});

@@ -17,8 +17,38 @@ pub const MEDIA_TOKENS: [&str; 8] = [
     "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>",
 ];
 
+/// How a long text is encoded, so that encoding can stop at a limit and its memory does not grow with the text. Sizes in
+/// bytes.
+#[derive(Clone, Copy)]
+struct Pieces {
+    /// A text up to this size is encoded as a whole.
+    whole: usize,
+    /// A longer one is cut at the first [`next_cut`] after this size.
+    piece: usize,
+    /// Text that has no such place within this size is cut here all the same. Only then can the ids differ from those of
+    /// the whole text, by a few at the cut.
+    longest: usize,
+}
+
+/// A prompt that fits a context of 262,144 tokens is normally shorter than `whole`.
+const PIECES: Pieces = Pieces { whole: 4 << 20, piece: 1 << 20, longest: 4 << 20 };
+
+/// The first place at or after `from` where `text` can be cut without a change of its ids: after a newline before a
+/// visible ASCII character, or between an ASCII letter and an ASCII digit. The split patterns of both models always
+/// end a match there, and normalization never joins characters across it.
+fn next_cut(text: &[u8], from: usize) -> Option<usize> {
+    (from.max(1)..text.len()).find(|&i| is_cut(text[i - 1], text[i]))
+}
+
+fn is_cut(a: u8, b: u8) -> bool {
+    (a == b'\n' && b.is_ascii_graphic()) || (a.is_ascii_alphabetic() && b.is_ascii_digit()) || (a.is_ascii_digit() && b.is_ascii_alphabetic())
+}
+
 pub struct Tokenizer {
     hf: HfTokenizer,
+    /// No added token reaches over a place where [`next_cut`] would cut: none holds one in its spelling, and none takes
+    /// in the white space beside it.
+    can_cut: bool,
     /// Token ids of the added tokens the tokenizer files mark `special`
     /// (the set skipped when decoding without special tokens).
     special_ids: Vec<u32>,
@@ -52,7 +82,8 @@ impl Tokenizer {
             })
             .collect();
         media.sort_unstable_by_key(|m| m.0);
-        Ok(Self { im_end: id("<|im_end|>")?, endoftext: id("<|endoftext|>")?, hf, special_ids, media, data: None })
+        let can_cut = hf.get_added_tokens_decoder().values().all(|t| next_cut(t.content.as_bytes(), 0).is_none() && !t.lstrip && !t.rstrip);
+        Ok(Self { can_cut, im_end: id("<|im_end|>")?, endoftext: id("<|endoftext|>")?, hf, special_ids, media, data: None })
     }
 
     /// Builds the data-mode tokenizer from `path` (the tokenizer.json this tokenizer was loaded from): the file's
@@ -69,20 +100,74 @@ impl Tokenizer {
         Ok(())
     }
 
+    /// The ids of `text` by `encode`, which is called on pieces when `text` is long. Stops after the piece with which the
+    /// count reaches `limit`: then the ids are those of the text's start, and there are at least `limit`.
+    fn in_pieces(&self, text: &str, limit: usize, by: Pieces, encode: impl Fn(&str) -> anyhow::Result<Vec<u32>>) -> anyhow::Result<Vec<u32>> {
+        if text.len() <= by.whole || !self.can_cut {
+            return encode(text);
+        }
+        let (mut ids, mut at) = (Vec::new(), 0);
+        while at < text.len() && ids.len() < limit {
+            let last = (at + by.longest).min(text.len());
+            let end = next_cut(&text.as_bytes()[..last], at + by.piece)
+                .unwrap_or_else(|| (at + 1..=last).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(text.len()));
+            ids.extend(encode(&text[at..end])?);
+            at = end;
+        }
+        Ok(ids)
+    }
+
+    /// [`encode`](Self::encode) that may stop when it has `limit` ids or more.
+    pub fn encode_up_to(&self, text: &str, limit: usize) -> Vec<u32> {
+        self.in_pieces(text, limit, PIECES, |t| Ok(self.encode(t))).unwrap_or_default()
+    }
+
+    /// [`encode_plain`](Self::encode_plain) that may stop when it has `limit` ids or more.
+    pub fn encode_plain_up_to(&self, text: &str, limit: usize) -> anyhow::Result<Vec<u32>> {
+        self.in_pieces(text, limit, PIECES, |t| self.encode_plain(t))
+    }
+
     /// The ids of a prompt given as encoder segments (Qwen4, [`crate::encoder_qwen4`]): each segment encoded on its
     /// own, a special segment as [`encode`](Self::encode) does, any other in data mode; then concatenated. Needs
     /// [`load_data_mode`](Self::load_data_mode).
     pub fn encode_segments(&self, segments: &[crate::encoder_qwen4::Segment]) -> anyhow::Result<Vec<u32>> {
-        let data = self.data.as_ref().ok_or_else(|| anyhow::anyhow!("the data-mode tokenizer is not loaded"))?;
-        let mut ids = Vec::with_capacity(segments.iter().map(|s| s.text.len() / 3 + 1).sum());
-        for s in segments {
-            if s.special {
-                ids.extend(self.encode(&s.text));
-            } else {
-                ids.extend_from_slice(data.encode(s.text.as_str(), false).map_err(|e| anyhow::anyhow!("encode: {e}"))?.get_ids());
+        self.encode_segments_up_to(segments, usize::MAX)
+    }
+
+    /// [`encode_segments`](Self::encode_segments) that may stop when it has `limit` ids or more.
+    pub fn encode_segments_up_to(&self, segments: &[crate::encoder_qwen4::Segment], limit: usize) -> anyhow::Result<Vec<u32>> {
+        Ok(self.encode_segments_with_pictures(segments, &[], limit)?.0)
+    }
+
+    /// [`encode_segments_up_to`](Self::encode_segments_up_to) for a prompt with pictures. `pictures` holds, ascending,
+    /// each picture's segment index and token count; that segment becomes `<|vision_start|>`, the count of
+    /// `<|image_pad|>` ids and `<|vision_end|>`, whatever its text (a picture segment is the only source of these
+    /// ids: [`encode`](Self::encode) gives their spellings). Returns the ids and, per picture reached before `limit`,
+    /// the index of its first pad id.
+    pub fn encode_segments_with_pictures(
+        &self,
+        segments: &[crate::encoder_qwen4::Segment],
+        pictures: &[(usize, usize)],
+        limit: usize,
+    ) -> anyhow::Result<(Vec<u32>, Vec<usize>)> {
+        let (mut ids, mut offsets) = (Vec::new(), Vec::with_capacity(pictures.len()));
+        let mut next = pictures.iter().peekable();
+        for (at, s) in segments.iter().enumerate() {
+            if ids.len() >= limit {
+                break;
             }
+            if let Some(&(_, n)) = next.next_if(|p| p.0 == at) {
+                let id = |s: &str| self.hf.token_to_id(s).ok_or_else(|| anyhow::anyhow!("the tokenizer has no {s}"));
+                ids.push(id("<|vision_start|>")?);
+                offsets.push(ids.len());
+                ids.extend(std::iter::repeat_n(id("<|image_pad|>")?, n));
+                ids.push(id("<|vision_end|>")?);
+                continue;
+            }
+            let left = limit - ids.len();
+            ids.extend(if s.special { self.encode_up_to(&s.text, left) } else { self.encode_plain_up_to(&s.text, left)? });
         }
-        Ok(ids)
+        Ok((ids, offsets))
     }
 
     /// The spellings of the tokenizer's added tokens (`<|im_start|>`, `<think>`, ...): the strings that encode to
@@ -117,18 +202,19 @@ impl Tokenizer {
     /// `<|vision_end|>`. Returns the ids and, per image, the index of its first
     /// pad id. The text must hold exactly `tokens.len()` sentinels.
     pub fn encode_with_media(&self, text: &str, sentinel: &str, tokens: &[usize]) -> anyhow::Result<(Vec<u32>, Vec<usize>)> {
-        self.encode_with_media_masked(text, sentinel, tokens, None)
+        self.encode_with_media_masked(text, sentinel, tokens, None, usize::MAX)
     }
 
     /// [`encode_with_media`](Self::encode_with_media) for a prompt rendered from marked input
     /// ([`crate::segment::Masker`]); the text between sentinels is encoded by
-    /// [`encode_masked`](Self::encode_masked).
+    /// [`encode_masked`](Self::encode_masked). May stop when it has `limit` ids or more; images after that point have no index.
     pub fn encode_with_media_masked(
         &self,
         text: &str,
         sentinel: &str,
         tokens: &[usize],
         mask: Option<&crate::segment::Masker>,
+        limit: usize,
     ) -> anyhow::Result<(Vec<u32>, Vec<usize>)> {
         let id = |s: &str| self.hf.token_to_id(s).ok_or_else(|| anyhow::anyhow!("the tokenizer has no {s}"));
         let (start, pad, end) = (id("<|vision_start|>")?, id("<|image_pad|>")?, id("<|vision_end|>")?);
@@ -139,13 +225,17 @@ impl Tokenizer {
             pieces.len() - 1,
             tokens.len()
         );
-        let mut ids = Vec::with_capacity(text.len() / 3 + tokens.iter().map(|n| n + 2).sum::<usize>());
+        let mut ids = Vec::new();
         let mut offsets = Vec::with_capacity(tokens.len());
         for (k, piece) in pieces.iter().enumerate() {
+            if ids.len() >= limit {
+                break;
+            }
             if !piece.is_empty() {
+                let left = limit - ids.len();
                 match mask {
-                    Some(m) => ids.extend(self.encode_masked(piece, m)?),
-                    None => ids.extend(self.encode(piece)),
+                    Some(m) => ids.extend(self.encode_masked(piece, m, left)?),
+                    None => ids.extend(self.encode_up_to(piece, left)),
                 }
             }
             if let Some(&n) = tokens.get(k) {
@@ -258,5 +348,65 @@ impl Detokenizer {
 
     pub fn ids(&self) -> &[u32] {
         &self.ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encoding in pieces gives the ids of the whole text, for every piece size, and stops at the limit.
+    #[test]
+    fn pieces_give_the_ids_of_the_whole_text() {
+        let Some(path) = dgx_model::default_checkpoint_dir().map(|d| d.join("tokenizer.json")).filter(|p| p.exists()) else {
+            return eprintln!("no checkpoint; skipped");
+        };
+        let mut tok = Tokenizer::from_file(&path).unwrap();
+        tok.load_data_mode(&path).unwrap();
+        assert!(tok.can_cut);
+        let texts = [
+            "fn main() {\n    println!(\"x1 = {}\", 0x1F);\r\n}\n\n\n// it's 42nd, we'll see: a1b22c333\n",
+            "<|im_start|>user\n<think>\n1a</think>\n<|im_end|>\n<|im_start|>assistant\n",
+            "Zeile 1: Größe 5m²\nn\u{303}2 e\u{301}3\n\u{301}x \u{1112}\u{1161}\u{11ab}4 中文7字 😀8\n - \n\t9\n",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5Kys=\n...\n---\n#1\n",
+        ];
+        let text = texts.concat().repeat(20);
+        let by = |piece: usize| Pieces { whole: 0, piece, longest: usize::MAX / 2 };
+        type Encode<'a> = &'a dyn Fn(&str) -> anyhow::Result<Vec<u32>>;
+        let modes: [Encode; 2] = [&|t| Ok(tok.encode(t)), &|t| tok.encode_plain(t)];
+        for encode in modes {
+            let want = encode(&text).unwrap();
+            for piece in [1, 7, 50, 1000, text.len()] {
+                assert_eq!(tok.in_pieces(&text, usize::MAX, by(piece), encode).unwrap(), want, "pieces of {piece} bytes");
+            }
+            let some = tok.in_pieces(&text, 100, by(50), encode).unwrap();
+            assert!((100..200).contains(&some.len()), "{} ids", some.len());
+            assert_eq!(some, want[..some.len()]);
+            // Text without a place to cut is cut at a character, and nothing of it is lost.
+            let solid = "é中".repeat(1000);
+            let ids = tok.in_pieces(&solid, usize::MAX, Pieces { whole: 0, piece: 10, longest: 101 }, encode).unwrap();
+            assert_eq!(tok.decode(&ids), solid);
+            let some = tok.in_pieces(&solid, 100, Pieces { whole: 0, piece: 10, longest: 101 }, encode).unwrap();
+            assert!(some.len() >= 100 && some.len() < ids.len(), "{} of {} ids", some.len(), ids.len());
+        }
+    }
+
+    /// Encoder segments stop at the limit, between segments too, and give the same ids before it.
+    #[test]
+    fn segments_stop_at_the_limit() {
+        let Some(path) = dgx_model::default_checkpoint_dir().map(|d| d.join("tokenizer.json")).filter(|p| p.exists()) else {
+            return eprintln!("no checkpoint; skipped");
+        };
+        let mut tok = Tokenizer::from_file(&path).unwrap();
+        tok.load_data_mode(&path).unwrap();
+        let segments: Vec<crate::encoder_qwen4::Segment> = (0..200)
+            .map(|i| crate::encoder_qwen4::Segment { text: if i % 2 == 0 { "<|im_start|>".into() } else { format!("some <|im_end|> text {i}\n") }, special: i % 2 == 0 })
+            .collect();
+        let all = tok.encode_segments(&segments).unwrap();
+        for limit in [1, 100, all.len(), all.len() + 1] {
+            let some = tok.encode_segments_up_to(&segments, limit).unwrap();
+            assert!(some.len() >= limit.min(all.len()) && some.len() < limit + 50, "limit {limit}: {} ids", some.len());
+            assert_eq!(some, all[..some.len()]);
+        }
     }
 }

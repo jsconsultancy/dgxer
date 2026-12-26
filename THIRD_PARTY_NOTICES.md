@@ -36,28 +36,36 @@ The container image carries this file, `LICENSE`, `NOTICE` and the license texts
 
 `tools/collect-licenses.py` lists the crates.io crates the executables are built from: the closure of the normal and
 build dependencies of `dgx-server`, `dgx-serving`, `dgx-loader` and `dgx-cli` (the `dgxer` command) in Cargo's resolve
-graph for aarch64-unknown-linux-gnu. That is 161 crates on 2026-12-24, including build-time-only crates such as `syn`,
-`cc` and the derive macros. The same crates' closure through Cargo.lock alone has 166; the collector names the five it
+graph for aarch64-unknown-linux-gnu. That is 177 crates on 2026-12-25, including build-time-only crates such as `syn`,
+`cc` and the derive macros. The graph also lists `zlib-rs`, an optional backend of `flate2` that dgxer does not
+compile. The same crates' closure through Cargo.lock alone has 182; the collector names the five it
 leaves out, and why, in `RECONCILE.txt`: `bumpalo`, `web-time` and `wit-bindgen` (WebAssembly only), `encode_unicode`
 (Windows only) and `zerocopy-derive` (a feature dgxer does not enable). It stops with an error on any crate it cannot
 account for, any license it does not know, or any license text it cannot find. The container image carries the files
 in `/opt/dgxer/licenses/<crate>-<version>/`, with `/opt/dgxer/licenses/INDEX.tsv` listing each crate's declared and
 elected license.
 
+Image input decodes with `png`, `zune-jpeg`, `image-webp` and `gif`, all taken under MIT. The build holds two
+versions of `miniz_oxide`, 0.8.9 and 0.9.1, each declared MIT OR Zlib OR Apache-2.0 and taken under MIT; the image
+carries each one's license text, in `/opt/dgxer/licenses/miniz_oxide-0.8.9/` and `.../miniz_oxide-0.9.1/`. There are
+two because `png` 0.18.1 needs `miniz_oxide` ^0.8 and `flate2` 1.1.11, which `png` uses, needs ^0.9. `flate2` 1.1.9
+would allow one version, but it is an older release, and it would be pinned only for that.
+
 | Declared license | Crates |
 |---|---|
-| MIT OR Apache-2.0 (and the same pair written `MIT/Apache-2.0`, `Apache-2.0 OR MIT`, `Apache-2.0 / MIT`) | 102, among them `anyhow`, `clap`, `cudarc`, `io-uring`, `libc`, `memmap2`, `rayon`, `regex`, `serde`, `serde_json`, `thiserror`, `toml` |
-| MIT | 38, among them `axum`, `cliclack`, `console`, `indicatif`, `winnow`, `hyper`, `tokio`, `tower`, and `llguidance`, `toktrie` and `derivre` (Copyright (c) Microsoft Corporation) |
+| MIT OR Apache-2.0 (and the same pair written `MIT/Apache-2.0`, `Apache-2.0 OR MIT`, `Apache-2.0 / MIT`) | 110, among them `anyhow`, `clap`, `cudarc`, `gif`, `image-webp`, `io-uring`, `libc`, `memmap2`, `png`, `rayon`, `regex`, `serde`, `serde_json`, `thiserror`, `toml` |
+| MIT | 39, among them `axum`, `cliclack`, `console`, `indicatif`, `winnow`, `hyper`, `tokio`, `tower`, and `llguidance`, `toktrie` and `derivre` (Copyright (c) Microsoft Corporation) |
 | Apache-2.0 | 7: `tokenizers`, `safetensors`, `spm_precompiled` (Hugging Face), `minijinja`, `minijinja-contrib`, `esaxx-rs`, `sync_wrapper` |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 2: `rustix`, `linux-raw-sys` |
-| Zlib OR Apache-2.0 OR MIT | 4: `bytemuck`, `bytemuck_derive`, `macro_rules_attribute`, `macro_rules_attribute-proc_macro` |
-| Unlicense OR MIT | 2: `aho-corasick`, `memchr` |
+| Zlib OR Apache-2.0 OR MIT (and the same three in another order) | 8: `bytemuck`, `bytemuck_derive`, `macro_rules_attribute`, `macro_rules_attribute-proc_macro`, `miniz_oxide` (two versions), `zune-core`, `zune-jpeg` |
+| Unlicense OR MIT | 3: `aho-corasick`, `byteorder-lite`, `memchr` |
+| 0BSD OR MIT OR Apache-2.0 | `adler2` |
 | BSD-2-Clause OR Apache-2.0 OR MIT | `zerocopy` |
 | Apache-2.0 OR BSL-1.0 | `ryu` |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | `unicode-ident` |
 | MIT AND BSD-3-Clause | `matchit` (includes code from httprouter, BSD-3-Clause, Copyright (c) 2013 Julien Schmidt) |
 | ISC | `libloading` |
-| Zlib | `foldhash` |
+| Zlib | 2: `foldhash`, `zlib-rs` |
 
 Where a crate offers a choice of licenses, Salient Data takes it under MIT, or Apache-2.0 where MIT is not among the
 choices, and keeps every condition joined by AND: `unicode-ident` is taken under MIT AND Unicode-3.0, and `matchit`
@@ -201,5 +209,5 @@ Every license text in the tables above has to travel with the container image, a
   and the Rust toolchain's texts supply them in `/opt/dgxer/licenses/`.
 - PSF-2.0, CNRI-Python and the texts of OpenSSL, libffi, zlib and NumPy, in `/opt/dgxer/licenses/`.
 - NVIDIA's container license, in `/NGC-DL-CONTAINER-LICENSE`, and Ubuntu's package licenses, in `/usr/share/doc/`.
-- BSL-1.0, Unlicense, the LLVM exception and LGPL-2.1-or-later are only alternatives in the crates' license
+- 0BSD, BSL-1.0, Unlicense, the LLVM exception and LGPL-2.1-or-later are only alternatives in the crates' license
   choices. They are not elected, so their texts are not needed.

@@ -80,4 +80,5 @@ The generators are written from the formats' public specifications and are not d
 **Prefill top-512 selector regression.** `qsa_pf_topk_exact_dxs_regression` replays attention-score rows that the
 engine dumped from a real prompt. Those rows are not distributed, and the test fails without them. Write your own
 rows with the engine's `DGX_PF_SCORE_DUMP`, and read them with `DGX_PF_SCORE_DUMP_FILE` (see
-`crates/kernels/tests/qsa_pf_topk.rs`).
+`crates/kernels/tests/qsa_pf_topk.rs`). Its own file, `qsa_pf_topk_dxs_rows.bin`, holds the same rows for
+both models: it belongs into `crates/kernels/tests/data/` for Qwen3.8 and into its `qwen4/` folder for Qwen4.

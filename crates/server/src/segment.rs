@@ -17,6 +17,10 @@ use crate::tokenizer::Tokenizer;
 const THINK: &str = "<think>";
 const THINK_END: &str = "</think>";
 
+/// The private-use characters that can be marks, as ranges `first..end` in groups of four: U+E000 to U+F8FB, then
+/// U+F0000 to U+FFFFB and U+100000 to U+10FFFB.
+const PRIVATE_USE: [(u32, u32); 3] = [(0xE000, 0xF8FC), (0xF_0000, 0xF_FFFC), (0x10_0000, 0x10_FFFC)];
+
 /// The marks for one request and the control-token spellings they stand for.
 pub struct Masker {
     open: char,
@@ -29,23 +33,32 @@ pub struct Masker {
 
 impl Masker {
     /// A masker for `inputs` (the messages and tools about to be rendered), or `None` when no string in them holds
-    /// a control spelling and nothing needs marking. `controls` are the tokenizer's added-token spellings.
-    pub fn new(controls: &[String], inputs: &[&Json]) -> Option<Self> {
+    /// a control spelling and nothing needs marking. `controls` are the tokenizer's added-token spellings. An error
+    /// means that the text needs marks and none can be made: such a request must be refused, never encoded without them.
+    pub fn new(controls: &[String], inputs: &[&Json]) -> anyhow::Result<Option<Self>> {
         let mut controls: Vec<String> = controls.iter().filter(|c| !c.trim().is_empty()).cloned().collect();
         controls.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         controls.dedup();
         if controls.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let re = regex::Regex::new(&controls.iter().map(|c| regex::escape(c)).collect::<Vec<_>>().join("|")).ok()?;
+        let re = regex::Regex::new(&controls.iter().map(|c| regex::escape(c)).collect::<Vec<_>>().join("|"))
+            .map_err(|e| anyhow::anyhow!("the pattern of the control tokens does not compile: {e}"))?;
         if !inputs.iter().any(|j| has_control(j, &re)) {
-            return None;
+            return Ok(None);
         }
-        // Four consecutive private-use characters that no input string holds.
-        let all: String = inputs.iter().map(|j| j.to_string()).collect();
-        let base = (0xE000u32..0xF8FC).step_by(4).find(|b| (0..4).all(|k| !all.contains(char::from_u32(b + k).unwrap())))?;
-        let ch = |k: u32| char::from_u32(base + k).unwrap();
-        Some(Self { open: ch(0), close: ch(1), ph: ch(2), ph_end: ch(3), controls, re })
+        // Four consecutive private-use characters that no input string holds. The input is read once.
+        let mut used = std::collections::HashSet::new();
+        for j in inputs {
+            note_private_use(j, &mut used);
+        }
+        let base = PRIVATE_USE
+            .into_iter()
+            .flat_map(|(first, end)| (first..end).step_by(4))
+            .find(|b| !used.contains(&(b / 4)))
+            .ok_or_else(|| anyhow::anyhow!("the messages and tools hold a character of every group of private-use characters, so their control-token spellings cannot be marked as text"))?;
+        let ch = |k: u32| char::from_u32(base + k).expect("a private-use character");
+        Ok(Some(Self { open: ch(0), close: ch(1), ph: ch(2), ph_end: ch(3), controls, re }))
     }
 
     /// `v` with every string that holds a control spelling marked. Object keys are left as they are: for messages,
@@ -215,6 +228,24 @@ fn is_assistant(m: &Json) -> bool {
     m.get("role").and_then(Json::as_str) == Some("assistant")
 }
 
+/// Adds the groups of four that the private-use characters of `v`, its keys included, belong to.
+fn note_private_use(v: &Json, used: &mut std::collections::HashSet<u32>) {
+    let groups = |s: &str| -> Vec<u32> {
+        s.chars().map(u32::from).filter(|c| PRIVATE_USE.iter().any(|(first, end)| (*first..*end).contains(c))).map(|c| c / 4).collect()
+    };
+    match v {
+        Json::String(s) => used.extend(groups(s)),
+        Json::Array(a) => a.iter().for_each(|x| note_private_use(x, used)),
+        Json::Object(o) => {
+            for (k, x) in o {
+                used.extend(groups(k));
+                note_private_use(x, used);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn has_control(v: &Json, re: &regex::Regex) -> bool {
     match v {
         Json::String(s) => re.is_match(s),
@@ -226,15 +257,16 @@ fn has_control(v: &Json, re: &regex::Regex) -> bool {
 
 impl Tokenizer {
     /// [`encode`](Self::encode) of a prompt rendered from marked input ([`Masker`]): the template's own text is
-    /// encoded with control tokens recognized, each marked string on its own as plain text.
-    pub fn encode_masked(&self, text: &str, mask: &Masker) -> anyhow::Result<Vec<u32>> {
-        let mut ids = Vec::with_capacity(text.len() / 3 + 1);
+    /// encoded with control tokens recognized, each marked string on its own as plain text. May stop when it has `limit`
+    /// ids or more.
+    pub fn encode_masked(&self, text: &str, mask: &Masker, limit: usize) -> anyhow::Result<Vec<u32>> {
+        let mut ids = Vec::new();
         for (plain, piece) in mask.split(text) {
-            if plain {
-                ids.extend(self.encode_plain(&piece)?);
-            } else {
-                ids.extend(self.encode(&piece));
+            if ids.len() >= limit {
+                break;
             }
+            let left = limit - ids.len();
+            ids.extend(if plain { self.encode_plain_up_to(&piece, left)? } else { self.encode_up_to(&piece, left) });
         }
         Ok(ids)
     }

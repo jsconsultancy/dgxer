@@ -23,7 +23,7 @@ use dgx_moe::{
 
 use crate::plan::{DRAFT_ROWS, DRAFT_STAGE_BYTES, DraftHeadPlan, Plan, Work};
 use crate::uring::{self, Ring};
-use crate::{Error, Region, Result, Weights, cuda};
+use crate::{Entry, Error, Region, Result, Weights, cuda};
 
 pub const SLOTS: usize = 4;
 pub const SLOT_BYTES: u64 = 256 << 20;
@@ -299,13 +299,83 @@ pub fn load(
         build_draft_head(ctx, &weights, &packers, stream, h, &rows)?;
     }
     stream.synchronize()?;
-    for (entry, v) in scale2 {
-        let e = &weights.manifest.entries[entry];
+    put_scale2(&weights.manifest.entries, scale2, |e, v| {
         let dst = weights.regions[e.region as usize].device_ptr() + e.offset;
-        cuda(unsafe { sys::cuMemcpyHtoD_v2(dst, v.as_ptr().cast(), v.len() * 4) }, "cuMemcpyHtoD")?;
-    }
+        cuda(unsafe { sys::cuMemcpyHtoD_v2(dst, v.as_ptr().cast(), v.len() * 4) }, "cuMemcpyHtoD")
+    })?;
     stats.seconds = t0.elapsed().as_secs_f64();
     Ok((weights, stats))
+}
+
+/// Hands each layer's `weight_scale_2` table to `put`, which copies it to the GPU. For Qwen3.8 it refuses a
+/// table that [`same_gate_up_scale`] refuses, before `put` sees it. No other code brings these tables into the weights.
+fn put_scale2(entries: &[Entry], tables: HashMap<usize, Vec<f32>>, mut put: impl FnMut(&Entry, &[f32]) -> Result<()>) -> Result<()> {
+    for (entry, v) in tables {
+        let e = &entries[entry];
+        if !dgx_shapes::IS_QWEN4 {
+            same_gate_up_scale(&e.name, &v)?;
+        }
+        put(e, &v)?;
+    }
+    Ok(())
+}
+
+/// Refuses a layer in which an expert's gate and up projections have different `weight_scale_2`. The Qwen3.8 prefill
+/// runs both in one pass and scales both with gate's value (moe_prefill.cu, `s2gu`), so a different value for up would
+/// give wrong prompt states without any error. `s2` holds [expert][gate, up, down].
+fn same_gate_up_scale(entry: &str, s2: &[f32]) -> Result<()> {
+    match s2.chunks_exact(3).position(|e| e[0].to_bits() != e[1].to_bits()) {
+        None => Ok(()),
+        Some(x) => Err(Error::Tensor(
+            entry.into(),
+            format!(
+                "expert {x}: weight_scale_2 is {} for gate_proj and {} for up_proj; this engine needs the same value for both",
+                s2[3 * x],
+                s2[3 * x + 1]
+            ),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod gate_up_scale_tests {
+    use std::collections::HashMap;
+
+    use super::{put_scale2, same_gate_up_scale};
+    use crate::{Entry, Region};
+
+    #[test]
+    fn a_layer_with_different_gate_and_up_scales_is_refused() {
+        let mut s2 = vec![0.25f32, 0.25, 0.5, 1.5, 1.5, 0.125];
+        assert!(same_gate_up_scale("L7.moe.scale2", &s2).is_ok(), "down may differ");
+        s2[4] = f32::from_bits(1.5f32.to_bits() + 1);
+        let e = same_gate_up_scale("L7.moe.scale2", &s2).unwrap_err().to_string();
+        assert!(e.contains("L7.moe.scale2") && e.contains("expert 1"), "{e}");
+    }
+
+    /// The loader's own path to the GPU: a layer with two scales stops the load of Qwen3.8 and is not copied. Qwen4's prefill
+    /// has a scale for each of the two, and its layers are copied as they are.
+    #[test]
+    fn the_loader_refuses_such_a_layer_before_it_copies_it() {
+        let entries = [Entry { name: "L7.moe.scale2".into(), region: Region::Dense, offset: 64, bytes: 24 }];
+        let load = |table: Vec<f32>| {
+            let mut copied = Vec::new();
+            let r = put_scale2(&entries, HashMap::from([(0, table)]), |e, v| {
+                copied.push((e.offset, v.to_vec()));
+                Ok(())
+            });
+            (r.map_err(|e| e.to_string()), copied)
+        };
+        let same = vec![0.25f32, 0.25, 0.5, 1.5, 1.5, 0.125];
+        assert_eq!(load(same.clone()), (Ok(()), vec![(64, same)]));
+        let differs = vec![0.25f32, 0.25, 0.5, 1.5, 1.25, 0.125];
+        let (r, copied) = load(differs.clone());
+        if dgx_shapes::IS_QWEN4 {
+            assert_eq!((r, copied), (Ok(()), vec![(64, differs)]));
+        } else {
+            assert!(r.unwrap_err().contains("expert 1") && copied.is_empty(), "{copied:?}");
+        }
+    }
 }
 
 /// Device buffers the jobs work in.

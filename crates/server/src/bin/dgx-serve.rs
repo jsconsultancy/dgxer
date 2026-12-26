@@ -4,15 +4,15 @@
 //!                  [--model qwen3.8-flash-next] [--max-model-len 262144]
 //!                  [--engine mock|cuda] [--packed FILE.dgxw]
 //!                  [--mock echo|echo-eos] [--mock-delay-ms 5]
-//!                  [--api-key KEY | --api-key-file PATH]
-//!                  [--vision] [--vision-max-image-pixels 4194304]
-//!                  [--vision-max-media-tokens 16384]
+//!                  [--api-key KEY | --api-key-file PATH] [--allowed-hosts NAME,...]
+//!                  [--vision] [--vision-max-image-pixels 16777216]
+//!                  [--vision-max-decoded-bytes 4294967296]
 //!
 //! `--vision` turns on image input ([`dgx_server::vision`]; off by default):
-//! images sent as `data:` URIs are parsed, capped and counted, and a
-//! generation request with one is answered 501 until the vision tower is
-//! built. The two caps (per image, per request) default to 4 MP and 16,384
-//! media tokens.
+//! images sent as `data:` URIs are parsed, limited and counted, and a
+//! generation request with one is answered 501, because this program's
+//! engines have no vision tower. An image above the first limit is made smaller. The second limits
+//! the pixels of one request's images, in bytes.
 //!
 //! With `--api-key` or `--api-key-file` (the file's contents, trimmed; it wins
 //! over `--api-key`), every route but `/health` requires the key
@@ -38,13 +38,14 @@ fn main() -> anyhow::Result<()> {
     let mut packed: Option<std::path::PathBuf> = None;
     let mut api_key: Option<String> = None;
     let mut api_key_file: Option<std::path::PathBuf> = None;
+    let mut allowed_hosts = String::new();
     let mut vision = dgx_server::vision::VisionConfig::default();
     let mut files = dgx_server::ModelFiles::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut v = || args.next().ok_or_else(|| anyhow::anyhow!("{a} needs a value"));
         match a.as_str() {
-            "--vision" | "--vision-max-image-pixels" | "--vision-max-media-tokens" => {
+            "--vision" | "--vision-max-image-pixels" | "--vision-max-decoded-bytes" => {
                 vision.parse_flag(&a, v)?;
             }
             "--host" => host = v()?,
@@ -65,11 +66,14 @@ fn main() -> anyhow::Result<()> {
             "--packed" => packed = Some(v()?.into()),
             "--api-key" => api_key = Some(v()?),
             "--api-key-file" => api_key_file = Some(v()?.into()),
+            "--allowed-hosts" => allowed_hosts = v()?,
             _ => anyhow::bail!("unknown argument {a}"),
         }
     }
     let ckpt = ckpt.ok_or_else(|| anyhow::anyhow!("no checkpoint; pass --checkpoint"))?;
     let api_key = dgx_server::auth::load_api_key(api_key, api_key_file.as_deref())?;
+    let hosts = dgx_server::auth::HostNames::new(dgx_server::auth::own_host_name().as_deref(), &host, &allowed_hosts)
+        .map_err(|e| anyhow::anyhow!("--allowed-hosts: {e}"))?;
     match engine_kind.as_str() {
         "mock" => {}
         "cuda" => {
@@ -92,7 +96,7 @@ fn main() -> anyhow::Result<()> {
     rt.block_on(async move {
         let state = dgx_server::app_state_with_files(&ckpt, files, engine, &model, max_len, vision)?;
         let auth = if api_key.is_some() { "API key required" } else { "no API key" };
-        let app = dgx_server::auth::protect(dgx_server::api::router(state), api_key);
+        let app = dgx_server::auth::guard(dgx_server::api::router(state), api_key, hosts);
         let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
         eprintln!("dgx-serve: http://{host}:{port} model {model} engine mock-{mock} ({auth})");
         axum::serve(listener, app).await?;

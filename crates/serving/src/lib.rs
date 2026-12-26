@@ -32,23 +32,41 @@
 //! alone with an error event; one with no lane fails every in-flight request,
 //! resets the worker and keeps serving, with `/health` degraded for a while
 //! ([`robust`]). If the reset itself fails on a CUDA call the process exits with
-//! [`EXIT_WORKER_RESET_FAILED`].
+//! [`EXIT_WORKER_RESET_FAILED`]. Any other error of the worker, or a panic, ends every
+//! request with an error event and the process with [`EXIT_WORKER_STOPPED`].
+//!
+//! The vision tower's control for checks (`dgx-engine`'s `vision-control` feature) is not part of the server. The
+//! first block shows that this crate reaches the tower, the second that it does not reach the control:
+//!
+//! ```no_run
+//! let _ = dgx_engine::vision::VisionTower::begin;
+//! ```
+//!
+//! ```compile_fail
+//! let _ = dgx_engine::vision::VisionTower::set_wrong_positions;
+//! ```
 
 mod admit_gate;
 pub mod config;
+mod hang_watch;
+mod log;
+mod pictures;
 mod ple_watch;
 pub mod robust;
 pub mod sample;
+pub mod start_memory;
+mod tower;
 mod worker;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use dgx_server::engine::{Engine, GenerateRequest, RequestHandle, RequestId, WaitQueue, WaitTicket};
+use dgx_server::pictures::PictureIndex;
 use tokio::sync::mpsc;
 
 pub use ple_watch::EXIT_PLE_FAILED;
-pub use robust::EXIT_WORKER_RESET_FAILED;
+pub use robust::{EXIT_WORKER_RESET_FAILED, EXIT_WORKER_STOPPED};
 pub use worker::{SpecConfig, WorkerConfig};
 
 /// Seconds admission keeps backfilling later requests that fit ahead of a front request waiting for KV
@@ -113,6 +131,14 @@ pub fn spec_config_fixed(dir: &std::path::Path, depth: u32) -> anyhow::Result<Sp
     Ok(SpecConfig { max_depth: depth, stop: 0.0, fixed_depth: true, ..spec_config(dir)? })
 }
 
+/// What the worker needs for prompts with pictures.
+pub(crate) struct Vision {
+    pub tower: dgx_engine::vision::VisionTower,
+    pub index: Arc<PictureIndex>,
+    /// Resized RGB pixels, width and height to the tower's BF16 patches.
+    pub patches: fn(&[u8], usize, usize) -> Result<Vec<u16>, String>,
+}
+
 pub(crate) enum Msg {
     /// A request, its event channel, the cell for its prefix-cache hit length
     /// ([`RequestHandle::with_cached_tokens`]), and its place in the wait queue,
@@ -142,6 +168,8 @@ pub(crate) struct Counts {
     /// The requests whose [`Msg::Cancel`] is on its way to the worker's loop: an open prompt reads this between two
     /// pieces, where the channel is not read while lanes decode.
     pub cancels: Mutex<Vec<RequestId>>,
+    /// Whether the GPU finishes what the worker gives it ([`hang_watch`]).
+    pub progress: hang_watch::Progress,
 }
 
 impl Counts {
@@ -178,6 +206,8 @@ pub struct CudaEngine {
     desc: String,
     /// The loaded kernel module, from its record (`dgx_kernels::KernelModule::describe`).
     kernels: String,
+    /// The pictures whose rows the engine has; None without a vision tower.
+    pictures: Option<Arc<PictureIndex>>,
 }
 
 impl CudaEngine {
@@ -187,13 +217,22 @@ impl CudaEngine {
     where
         F: FnOnce() -> anyhow::Result<dgx_engine::Engine> + Send + 'static,
     {
+        Self::start_with_tower(move || Ok((make()?, None)), cfg)
+    }
+
+    /// [`start`](Self::start), and `make` can also build the vision tower. The engine then takes pictures; its options
+    /// must have `vision` on.
+    pub fn start_with_tower<F>(make: F, cfg: WorkerConfig) -> anyhow::Result<Arc<Self>>
+    where
+        F: FnOnce() -> anyhow::Result<(dgx_engine::Engine, Option<dgx_engine::vision::VisionTower>)> + Send + 'static,
+    {
         let queue = WaitQueue::new(cfg.queue);
         let (tx, rx) = std_mpsc::channel();
         let (ready_tx, ready_rx) = std_mpsc::channel();
         let counts = Arc::new(Counts::default());
         let c = counts.clone();
         let worker = std::thread::Builder::new().name("dgx-engine".into()).spawn(move || {
-            let eng = match make() {
+            let (eng, tower) = match make() {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -221,26 +260,27 @@ impl CudaEngine {
             // After a failure the watch also releases the round table's device waits (ple_watch RELEASE_INVARIANT).
             let table = eng.ple.round_table();
             if let Err(e) = ple_watch::spawn_exit_watch(failure, ple_watch::EXIT_GRACE, move || table.release_waits(), |code| std::process::exit(code)) {
-                eprintln!("dgx-engine: could not start the PLE exit watch: {e}");
+                log::say(&format!("dgx-engine: could not start the PLE exit watch: {e}"));
             }
-            let _ = ready_tx.send(Ok((desc, eng.kernels.describe())));
-            if let Err(e) = worker::run(eng, rx, c.clone(), cfg) {
+            if let Err(e) = hang_watch::spawn(Arc::downgrade(&c), |code| std::process::exit(code)) {
+                log::say(&format!("dgx-engine: could not start the hang watch: {e}"));
+            }
+            let vision = tower.map(|tower| Vision { tower, index: Arc::default(), patches: dgx_server::pixels::patches_bf16 });
+            let _ = ready_tx.send(Ok((desc, eng.kernels.describe(), vision.as_ref().map(|v| v.index.clone()))));
+            if let Err(e) = worker::run(eng, vision, rx, c.clone(), cfg) {
                 if let Some(why) = c.ple_failure() {
                     // The worker stopped on an error and the reader has failed: the failure is the cause.
-                    eprintln!("dgx-engine: {e:#}; the PLE reader failed: {why}; exiting with code {}", EXIT_PLE_FAILED);
+                    log::say(&format!("dgx-engine: {e:#}; the PLE reader failed: {why}; exiting with code {EXIT_PLE_FAILED}"));
                     std::process::exit(EXIT_PLE_FAILED);
                 }
-                if e.downcast_ref::<worker::ResetFailed>().is_some() {
-                    // A CUDA call failed while the worker recovered from a device error: the context cannot be
-                    // trusted, and there is no in-process re-init. A supervisor restarts the process.
-                    eprintln!("dgx-engine: {e:#}; exiting with code {EXIT_WORKER_RESET_FAILED}");
-                    std::process::exit(EXIT_WORKER_RESET_FAILED);
-                }
-                eprintln!("dgx-engine worker stopped: {e:#}");
+                // An error before the first request: a malformed setting, or a failed warm-up. (Later errors end the
+                // process in the worker.) Without a worker the server can answer nothing, so it does not stay up.
+                log::say(&format!("dgx-engine: the worker could not start: {e:#}; exiting with code 1"));
+                std::process::exit(1);
             }
         })?;
-        let (desc, kernels) = ready_rx.recv()??;
-        Ok(Arc::new(Self { tx: Mutex::new(Some(tx)), worker: Mutex::new(Some(worker)), next_id: AtomicU64::new(1), counts, queue, desc, kernels }))
+        let (desc, kernels, pictures) = ready_rx.recv()??;
+        Ok(Arc::new(Self { tx: Mutex::new(Some(tx)), worker: Mutex::new(Some(worker)), next_id: AtomicU64::new(1), counts, queue, desc, kernels, pictures }))
     }
 
     fn send(&self, m: Msg) -> bool {
@@ -298,7 +338,10 @@ impl Engine for CudaEngine {
     fn degraded(&self) -> Option<String> {
         match self.counts.ple_failure() {
             Some(why) => Some(format!("failed: the PLE reader failed: {why}")),
-            None => self.counts.robust.degraded_text(),
+            None => match self.counts.progress.stuck() {
+                Some(s) => Some(format!("failed: no GPU work has finished for {s} s")),
+                None => self.counts.robust.degraded_text(),
+            },
         }
     }
 
@@ -318,10 +361,15 @@ impl Engine for CudaEngine {
         Some(self.kernels.clone())
     }
 
-    /// The worker thread runs and has entered its round loop, and the PLE reader has not failed.
+    fn pictures(&self) -> Option<Arc<PictureIndex>> {
+        self.pictures.clone()
+    }
+
+    /// The worker thread runs and has entered its round loop, the PLE reader has not failed, and the GPU makes progress.
     fn healthy(&self) -> bool {
         self.counts.ready.load(Ordering::Acquire)
             && self.counts.ple_failure().is_none()
+            && self.counts.progress.stuck().is_none()
             && self.worker.lock().unwrap().as_ref().is_some_and(|w| !w.is_finished())
     }
 }

@@ -181,7 +181,7 @@ mod tests {
     fn an_arrival_a_cancel_and_an_expiry_each_try_once() {
         let (mut l, _) = Loop::waiting();
         let t0 = Instant::now();
-        let mut passes = |l: &mut Loop, what: &str, want: usize| {
+        let passes = |l: &mut Loop, what: &str, want: usize| {
             for i in 0..50 {
                 l.pass(t0 + Duration::from_micros(i));
             }

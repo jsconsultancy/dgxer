@@ -121,7 +121,11 @@ impl CheckpointIndex {
             .map_err(io)?;
         paths.retain(|p| p.extension().is_some_and(|x| x == "safetensors"));
         paths.sort();
+        Self::open_shards(dir, paths)
+    }
 
+    /// Indexes exactly the shard files `paths`, in that order. `dir` is the checkpoint directory they belong to.
+    pub fn open_shards(dir: &Path, paths: Vec<PathBuf>) -> Result<Self, IndexError> {
         let mut shards = Vec::with_capacity(paths.len());
         let mut tensors = Vec::new();
         for (si, path) in paths.into_iter().enumerate() {
@@ -186,6 +190,20 @@ impl CheckpointIndex {
         let b = self.read_small(name)?;
         Ok(b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect())
     }
+}
+
+/// The index file of a sharded checkpoint.
+pub const INDEX_FILE: &str = "model.safetensors.index.json";
+
+/// The weight map of the index file `path`: tensor name -> shard file, relative to the index file's directory.
+pub fn read_weight_map(path: &Path) -> Result<HashMap<String, String>, IndexError> {
+    #[derive(serde::Deserialize)]
+    struct Index {
+        weight_map: HashMap<String, String>,
+    }
+    let text = std::fs::read(path).map_err(|e| IndexError::Io(path.into(), e))?;
+    let index: Index = serde_json::from_slice(&text).map_err(|e| IndexError::Header(path.into(), format!("not a shard index: {e}")))?;
+    Ok(index.weight_map)
 }
 
 fn read_shard(si: usize, path: PathBuf) -> Result<(Shard, Vec<TensorEntry>), IndexError> {

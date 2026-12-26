@@ -158,12 +158,13 @@ fn stop_acts_on_the_recorded_container_and_keeps_the_record_when_docker_cannot_a
     // The table names what a user can use: the container's host pid and the command that shows its log.
     let o = dgxer_fake(&d, &["status"]);
     let (out, _) = text(&o);
-    let row = out.lines().find(|l| l.starts_with("qwen4 ")).unwrap_or_else(|| panic!("no row for qwen4: {out}"));
+    let row = out.lines().find(|l| l.starts_with("qwen4-nvfp4 ")).unwrap_or_else(|| panic!("no row for qwen4-nvfp4: {out}"));
     assert!(row.contains("999999") && row.contains("docker logs cccccccccccc") && !row.contains("null"), "{row}");
-    let o = dgxer_fake(&d, &["stop", "--recipe", "qwen4"]);
+    // Its new name finds the record, which a release from before that name may have written.
+    let o = dgxer_fake(&d, &["stop", "--recipe", "qwen4-nvfp4"]);
     let (out, err) = text(&o);
     assert!(o.status.success(), "{err}");
-    assert!(out.contains("stopped qwen4 (container cccccccccccc)") && !out.contains("pid 0"), "{out}");
+    assert!(out.contains("stopped qwen4-nvfp4 (container cccccccccccc)") && !out.contains("pid 0"), "{out}");
     assert!(!rp.exists());
     let log = std::fs::read_to_string(d.join("docker.log")).unwrap();
     assert!(log.contains(&format!("stop -t 60 {id}")) && log.contains(&format!("rm {id}")), "{log}");
@@ -356,6 +357,39 @@ fn doctor_and_prepare_use_one_hub_folder() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A server without an API key answers only to host names that it knows. Where other machines can reach such a server, the
+/// doctor names the setting that adds a name, while that setting names none; in no other case does it speak of it.
+#[test]
+fn doctor_names_allowed_hosts_for_an_open_server_without_a_key() {
+    let d = scratch("hosts");
+    let bin = d.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/bin/false", bin.join("nvidia-smi")).unwrap(); // no GPU query from a test
+    std::fs::create_dir_all(d.join(".config/dgxer")).unwrap();
+    std::fs::write(d.join(".config/dgxer/api-key"), "k\n").unwrap();
+    let doctor = |set: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dgxer"));
+        c.args(["doctor", "--recipe", "qwen4"]).args(set.iter().flat_map(|s| ["--set", s]));
+        c.current_dir(&d).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("HOME", &d);
+        c.env("XDG_CONFIG_HOME", d.join("config")).env("XDG_STATE_HOME", d.join("state"));
+        let (out, err) = text(&c.output().unwrap());
+        out + &err
+    };
+    for set in [&["host=0.0.0.0", "api_key_file=unset"][..], &["host=0.0.0.0", "api_key_file=unset", "allowed_hosts="]] {
+        let out = doctor(set);
+        let named: Vec<&str> = out.lines().filter(|l| l.contains("allowed_hosts")).collect();
+        assert!(named.len() == 1 && named[0].contains("api key") && named[0].contains("HTTP 403"), "{set:?}: {out}");
+        assert!(named[0].contains("allowed_hosts = \"NAME,...\" in [serve]"), "{set:?}: {out}");
+    }
+    // With a name already set, with a key file, with a key in the settings, or for this machine only: not a word about it.
+    let with_a_name = ["host=0.0.0.0", "api_key_file=unset", "allowed_hosts=spark.example,models.example"];
+    for set in [&with_a_name[..], &[], &["host=0.0.0.0"], &["api_key_file=unset"], &["host=0.0.0.0", "api_key_file=unset", "api_key=k"]] {
+        let out = doctor(set);
+        assert!(out.contains("api key") && !out.contains("allowed_hosts"), "{set:?}: {out}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Each built-in recipe's `requires.prepare_disk_gib` is what the preparation script asks for with nothing written yet:
 /// its outputs, plus 2% and 4 GiB.
 #[test]
@@ -394,7 +428,7 @@ fn start_needs_prepared_weights() {
     let o = dgxer(&d, &["start", "--set", &format!("prepare.out={}", d.join("w").display())]);
     let (_, err) = text(&o);
     assert!(!o.status.success());
-    assert!(err.contains("weights.env not found: run dgxer prepare --recipe qwen4 first"), "{err}");
+    assert!(err.contains("weights.env not found: run dgxer prepare --recipe qwen4-nvfp4 first"), "{err}");
     assert!(!d.join("state/dgxer/run/qwen4.json").exists());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -498,7 +532,7 @@ fn start_refuses_a_serve_binary_of_the_other_model() {
     let o = dgxer(&d, &["start", "--set", &format!("prepare.out={}", w.display()), "--set", "api_key_file=unset", "--serve-bin", bin.to_str().unwrap()]);
     let (_, err) = text(&o);
     assert!(!o.status.success());
-    assert!(err.contains("is built for qwen38, the recipe needs qwen4: run dgxer build --recipe qwen4"), "{err}");
+    assert!(err.contains("is built for qwen38, the recipe needs qwen4: run dgxer build --recipe qwen4-nvfp4"), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -556,5 +590,192 @@ fn status_and_stop_act_on_a_run_record() {
     assert!(other.try_wait().unwrap().is_none());
     let _ = other.kill();
     let _ = other.wait();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Each renamed recipe: its name before v1.11, which every file that dgxer writes holds, and its name since.
+const RENAMED: [(&str, &str); 3] = [("qwen4", "qwen4-nvfp4"), ("qwen4-1m", "qwen4-nvfp4-1m"), ("qwen38", "qwen38-fp4local")];
+
+/// Both names give the same files, commands and unit, down to the byte, and those hold the old name alone: a server, a
+/// unit and weights of an older release are found again, and an older release finds them after a rollback.
+#[test]
+fn both_names_of_a_recipe_give_the_same_files_and_commands() {
+    let d = scratch("names");
+    let r = repo();
+    let rs = r.to_str().unwrap();
+    for (old, new) in RENAMED {
+        let same = |args: &[&str]| {
+            let run = |name: &str| {
+                let o = dgxer(&d, &[args, &["--recipe", name]].concat());
+                assert!(o.status.success(), "{args:?} {name}: {}", text(&o).1);
+                text(&o).0
+            };
+            let (a, b) = (run(old), run(new));
+            assert_eq!(a, b, "{args:?}");
+            assert!(!b.contains(new), "{args:?} writes the new name: {b}");
+            b
+        };
+        for backend in ["native", "container"] {
+            let out = same(&["start", "--dry-run", "--backend", backend]);
+            assert!(out.lines().next().unwrap().ends_with(&format!("/{old}.serve.toml")), "{out}");
+            same(&["build", "--dry-run", "--backend", backend, "--repo", rs]);
+            same(&["prepare", "--dry-run", "--backend", backend, "--repo", rs]);
+        }
+        let unit = same(&["service"]);
+        assert!(unit.contains(&format!(" start --foreground --recipe {old}\n")) && unit.contains(&format!(" stop --recipe {old}\n")), "{unit}");
+        let lock = |name: &str| {
+            let p = d.join("lock.toml");
+            let o = dgxer(&d, &["recipe", "lock", name, "--out", p.to_str().unwrap()]);
+            assert!(o.status.success(), "{}", text(&o).1);
+            std::fs::read_to_string(&p).unwrap()
+        };
+        assert_eq!(lock(old), lock(new));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A server that was started under one name is refused, found and stopped under the other.
+#[test]
+fn a_server_is_one_under_both_names() {
+    let d = scratch("onename");
+    let w = d.join("w");
+    std::fs::create_dir_all(&w).unwrap();
+    std::fs::write(w.join("weights.env"), format!("MODEL_HOST={0}/hub\nMODEL_REV=8e5a3e908c39c939720386f56dccabdcc4da79d1\nPACKED={0}/w/p.dgxw\n", d.display())).unwrap();
+    std::fs::write(w.join("p.dgxw"), "").unwrap();
+    let bin = d.join("dgx-serve-cuda");
+    std::fs::write(&bin, "#!/bin/sh\necho '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}'\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+    let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+    // The record that a release from before the new names wrote.
+    let rec = serde_json::json!({
+        "recipe": "qwen4", "pid": child.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 1,
+        "log": null, "config": "/c.toml", "started": 0
+    });
+    let dir = d.join("state/dgxer/run");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("qwen4.json"), rec.to_string()).unwrap();
+    let starts: Vec<Output> = ["qwen4", "qwen4-nvfp4"]
+        .iter()
+        .map(|n| dgxer(&d, &["start", "--recipe", n, "--set", &format!("prepare.out={}", w.display()), "--set", "api_key_file=unset", "--serve-bin", bin.to_str().unwrap()]))
+        .collect();
+    let status = dgxer(&d, &["status", "--json"]);
+    let connect = dgxer(&d, &["connect", "codex", "--recipe", "qwen4-nvfp4"]);
+    let stop = dgxer(&d, &["stop", "--recipe", "qwen4-nvfp4", "--timeout", "5"]);
+    let left = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    for o in &starts {
+        let (_, err) = text(o);
+        assert!(!o.status.success() && err.contains("recipe qwen4-nvfp4 already runs (pid"), "{err}");
+    }
+    // A script reads the same field as before; the new name has a field of its own.
+    let v: serde_json::Value = serde_json::from_str(&text(&status).0).unwrap();
+    assert_eq!((v["servers"][0]["recipe"].as_str(), v["servers"][0]["display_name"].as_str()), (Some("qwen4"), Some("qwen4-nvfp4")));
+    assert!(text(&connect).0.contains("http://127.0.0.1:1/v1"), "{:?}", text(&connect));
+    assert!(stop.status.success() && text(&stop).0.contains("stopped qwen4-nvfp4 (pid"), "{:?}", text(&stop));
+    assert!(!left, "the server still runs after dgxer stop");
+    assert!(!dir.join("qwen4.json").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a start under the new name leaves for a release that knows only the old one: every file has the old name.
+#[test]
+fn a_native_start_under_the_new_name_writes_files_with_the_old_one() {
+    let d = scratch("oldfiles");
+    let w = d.join("w");
+    std::fs::create_dir_all(&w).unwrap();
+    std::fs::write(w.join("weights.env"), format!("MODEL_HOST={0}/hub\nMODEL_REV=00b1f612ea8c24739c2fc38d010d92ce54349e22\nPACKED={0}/w/p.dgxw\n", d.display())).unwrap();
+    std::fs::write(w.join("p.dgxw"), "").unwrap();
+    // A server that ends at once, so a start in the foreground leaves its record, and one in the background its log.
+    let bin = d.join("dgx-serve-cuda");
+    std::fs::write(&bin, "#!/bin/sh\ncase \"$*\" in\n*--settings-json*) echo '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}' ;;\n*--print-config*) echo 'port = 1 # default' ;;\nesac\n").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let files = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    };
+    let out = format!("prepare.out={}", w.display());
+    let start = ["start", "--recipe=qwen4-nvfp4", "--set", &out, "--set", "api_key_file=unset", "--serve-bin", bin.to_str().unwrap()];
+    let run = d.join("state/dgxer/run");
+    let o = dgxer(&d, &start);
+    assert!(o.status.success(), "{:?}", text(&o));
+    assert_eq!(files(&run), ["qwen4.json", "qwen4.start-lock"]);
+    assert_eq!(files(&w), ["p.dgxw", "qwen4.lock.toml", "qwen4.serve.toml", "weights.env"]);
+    let rec: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(run.join("qwen4.json")).unwrap()).unwrap();
+    assert_eq!((rec["recipe"].as_str(), rec["args"][1].as_str()), (Some("qwen4"), Some("--recipe=qwen4")), "{rec}");
+    let o = dgxer(&d, &[&start[..], &["--detach", "--wait", "1"]].concat());
+    assert!(!o.status.success(), "{:?}", text(&o));
+    assert!(files(&run).contains(&"qwen4.log".to_string()) && !files(&run).iter().any(|n| n.contains("nvfp4")), "{:?}", files(&run));
+    // The service unit, too.
+    let unit = text(&dgxer(&d, &["service", "--recipe", "qwen4-nvfp4"])).0;
+    assert!(unit.contains(" start --foreground --recipe qwen4\n") && unit.contains(" stop --recipe qwen4\n"), "{unit}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `recipe show` prints a built-in recipe with the name that was asked for, so its text can be saved as a file of that
+/// name; the file then stands for the recipe under both names, and the list shows it once.
+#[test]
+fn a_shown_recipe_can_be_saved_under_either_name() {
+    for (old, new) in RENAMED {
+        for name in [old, new] {
+            let d = scratch(&format!("show-{name}"));
+            let shown = text(&dgxer(&d, &["recipe", "show", name])).0;
+            assert!(shown.contains(&format!("\nname = \"{name}\"\n")), "{shown}");
+            let own = d.join("config/dgxer/recipes");
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join(format!("{name}.toml")), &shown).unwrap();
+            let o = dgxer(&d, &["recipe", "validate", name, "--no-binary"]);
+            assert!(o.status.success() && text(&o).0.starts_with("ok "), "{name}: {:?}", text(&o));
+            let list: serde_json::Value = serde_json::from_str(&text(&dgxer(&d, &["recipe", "list", "--json"])).0).unwrap();
+            let mine: Vec<_> = list.as_array().unwrap().iter().filter(|r| r["from"] != "built-in").collect();
+            assert_eq!(mine.len(), 1, "{name}: {list}");
+            assert_eq!(mine[0]["name"], name, "{list}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// `dgxer connect claude` gives the limit of the server that runs: a start can have set another context than the recipe.
+#[test]
+fn connect_takes_the_context_of_the_running_server() {
+    let d = scratch("connect");
+    let window = |o: &Output| text(o).0.lines().find_map(|l| l.strip_prefix("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=").map(String::from));
+    let o = dgxer(&d, &["connect", "claude", "--recipe", "qwen4"]);
+    assert_eq!(window(&o).as_deref(), Some("190000"), "{:?}", text(&o));
+    let o = dgxer(&d, &["connect", "claude", "--recipe", "qwen4-1m"]);
+    assert_eq!(window(&o).as_deref(), Some("970000"), "{:?}", text(&o));
+    let cfg = d.join("serve.toml");
+    std::fs::write(&cfg, "port = 18100\nmax_model_len = 200000\n").unwrap();
+    let mut server = Command::new("sleep").arg("60").spawn().unwrap();
+    let exe = std::fs::canonicalize(format!("/proc/{}/exe", server.id())).unwrap();
+    let run = d.join("state/dgxer/run");
+    std::fs::create_dir_all(&run).unwrap();
+    let written = std::fs::metadata(&cfg).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let record = |started: u64| {
+        let rec = serde_json::json!({"recipe": "qwen4", "pid": server.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 18100,
+            "log": null, "config": cfg.display().to_string(), "started": started});
+        std::fs::write(run.join("qwen4.json"), rec.to_string()).unwrap();
+    };
+    record(written);
+    let fits = dgxer(&d, &["connect", "claude"]);
+    // The settings file was written again after the start, or is gone: no value rather than a wrong one.
+    record(written - 1);
+    let changed = dgxer(&d, &["connect", "claude"]);
+    record(written);
+    std::fs::remove_file(&cfg).unwrap();
+    let gone = dgxer(&d, &["connect", "claude"]);
+    server.kill().unwrap();
+    server.wait().unwrap();
+    for o in [&fits, &changed, &gone] {
+        assert!(text(o).0.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:18100\n"), "{:?}", text(o));
+    }
+    assert_eq!(window(&fits).as_deref(), Some("120000"), "{:?}", text(&fits));
+    for o in [&changed, &gone] {
+        assert!(window(o).is_none() && text(o).0.contains("cannot tell this server's context"), "{:?}", text(o));
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

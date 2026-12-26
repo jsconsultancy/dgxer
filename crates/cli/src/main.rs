@@ -1,8 +1,8 @@
 //! dgxer: build, prepare and serve dgxer models from recipes.
 //!
 //! A recipe is a named TOML file holding every choice for one configuration: the model and checkpoint, the
-//! build, the weight preparation and the serve settings. Built-in recipes: qwen4 (the default), qwen4-1m, qwen38 and
-//! qwen4-bf16 (experimental). User recipes live in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/NAME.toml` and may
+//! build, the weight preparation and the serve settings. `dgxer recipe list` shows the built-in ones; three of them have
+//! an old name too, which works everywhere and stands in every file that dgxer writes (store.rs). User recipes live in `${XDG_CONFIG_HOME:-~/.config}/dgxer/recipes/NAME.toml` and may
 //! extend another recipe. `prepare` and `start` run a recipe on one of two backends: the container backend (the release
 //! image, one for every model), which is the default of a container install, or the native backend (the host's own
 //! binaries, which `build` makes), the default of a source install and a source tree. `stop`, `status` and `doctor` go
@@ -13,9 +13,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dgx_cli::native::{self, Level, Liveness, RunRecord, Stopped};
 use dgx_cli::plan::{self, Backend, Cmd as PlanCmd, Context};
-use dgx_cli::recipe::{RecipeFile, Resolved, SECTIONS, stage_of, value_text};
+use dgx_cli::recipe::{Origin, RecipeFile, Resolved, SECTIONS, stage_of, value_text};
 use dgx_cli::settings::Tool;
-use dgx_cli::store::{DEFAULT_RECIPE, Store, user_dir};
+use dgx_cli::store::{BUILTIN, DEFAULT_RECIPE, RENAMED_IN, Store, builtin_key, names, user_dir};
 use dgx_cli::{aligned, clients, lock, report, service, settings, setup, syscheck, update};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ enum Cmd {
         /// The tool.
         #[arg(value_parser = clients::TOOLS.iter().map(|(t, _)| *t).collect::<Vec<_>>())]
         tool: String,
-        /// The recipe whose server to use. Default: the one that runs, else qwen4.
+        /// The recipe whose server to use. Default: the one that runs, else qwen4-nvfp4.
         #[arg(long)]
         recipe: Option<String>,
     },
@@ -82,7 +82,8 @@ enum Cmd {
     /// Check the host for a recipe: GPU, driver, memory, Docker and the image (or the binaries), checkpoint, weights,
     /// disk, port, and the system settings that slow a server down. Changes nothing.
     Doctor {
-        #[arg(long, default_value = DEFAULT_RECIPE)]
+        /// The recipe. Default: qwen4-nvfp4.
+        #[arg(long, default_value = DEFAULT_RECIPE, hide_default_value = true)]
         recipe: String,
         /// Check for this backend. Default: the one dgxer start would use.
         #[arg(long, value_enum)]
@@ -100,8 +101,8 @@ enum Cmd {
     /// Write a text file that describes this installation, for a problem report. It holds versions, settings, checks and
     /// counts; no key, prompt, reply, path, name or address. Nothing is sent.
     Report {
-        /// The recipe to describe.
-        #[arg(long, default_value = DEFAULT_RECIPE)]
+        /// The recipe to describe. Default: qwen4-nvfp4.
+        #[arg(long, default_value = DEFAULT_RECIPE, hide_default_value = true)]
         recipe: String,
         /// Describe this backend. Default: the one dgxer start would use.
         #[arg(long, value_enum)]
@@ -117,8 +118,8 @@ enum Cmd {
     },
     /// Print a systemd user unit that runs a recipe's server and starts it again after a failure. Changes nothing.
     Service {
-        /// The recipe to serve.
-        #[arg(long, default_value = DEFAULT_RECIPE)]
+        /// The recipe to serve. Default: qwen4-nvfp4. The unit says a renamed recipe's old name, which every release knows.
+        #[arg(long, default_value = DEFAULT_RECIPE, hide_default_value = true)]
         recipe: String,
     },
     /// Update dgxer to another release (the newest by default), or check for one (--check), or switch back to the
@@ -197,7 +198,7 @@ enum RecipeCmd {
     /// Write a recipe's lock file: the resolved recipe and its stage fingerprints.
     Lock {
         name: String,
-        /// Default: <prepare.out>/<name>.lock.toml.
+        /// Default: <prepare.out>/<name>.lock.toml, with a renamed recipe's old name.
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long, default_value = "")]
@@ -227,8 +228,8 @@ impl From<BackendArg> for Backend {
 
 #[derive(clap::Args)]
 struct StageArgs {
-    /// The recipe. Default: qwen4.
-    #[arg(long, default_value = DEFAULT_RECIPE)]
+    /// The recipe. Default: qwen4-nvfp4.
+    #[arg(long, default_value = DEFAULT_RECIPE, hide_default_value = true)]
     recipe: String,
     /// container: the release image (one for every model). native: the host's own binaries. Default: the recipe's
     /// container.backend, else container for a container install and native for a source install or a source tree.
@@ -387,7 +388,7 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                     .iter()
                     .map(|(e, r)| {
                         serde_json::json!({
-                            "name": e.file.name, "from": e.file.from, "shadows_builtin": e.shadows_builtin,
+                            "name": e.file.name, "display_name": r.shown, "from": e.file.from, "shadows_builtin": e.shadows_builtin,
                             "family": r.str("model", "family"), "experimental": r.experimental(),
                             "extends": r.str("recipe", "extends"), "description": r.str("recipe", "description"),
                         })
@@ -405,9 +406,12 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                     if r.experimental() && !d.contains("experimental") {
                         d.push_str(" (experimental)");
                     }
-                    table.push([e.file.name.clone(), r.str("model", "family").unwrap_or("?").to_string(), src, d]);
+                    table.push([r.shown.clone(), r.str("model", "family").unwrap_or("?").to_string(), src, d]);
                 }
                 print!("{}", aligned(&table));
+                for (old, new) in st.names.taken() {
+                    println!("{new} is your own recipe, so the built-in recipe of that name is listed as {old}, its name before v1.11.");
+                }
             }
             Ok(())
         }
@@ -417,13 +421,18 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                     bail!("--origin and --set need --resolved");
                 }
                 let f = st.find(&name).ok_or_else(|| anyhow!("no recipe named {name}"))?;
-                let text = dgx_cli::store::BUILTIN.iter().find(|(n, _)| *n == name && f.from == "built-in").map(|(_, t)| t.to_string());
+                let text = BUILTIN.iter().find(|(n, _)| builtin_key(n) == f.name && f.from == "built-in");
                 let text = match text {
-                    Some(t) => t,
+                    // The name as it was asked for, so that the text can be saved as a file of that name.
+                    Some((n, t)) => t.replacen(&format!("\nname = \"{n}\"\n"), &format!("\nname = \"{name}\"\n"), 1),
                     None => std::fs::read_to_string(&f.from).with_context(|| format!("reading {}", f.from))?,
                 };
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&f.table)?);
+                    let mut t = f.table.clone();
+                    if let Some(head) = t.get_mut("recipe").and_then(toml::Value::as_table_mut) {
+                        head.insert("display_name".into(), st.names.shown(&f.name).into());
+                    }
+                    println!("{}", serde_json::to_string_pretty(&t)?);
                 } else {
                     print!("{text}");
                 }
@@ -437,17 +446,29 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                     for (k, (v, o)) in keys {
                         let val = serde_json::to_value(v)?;
                         t.insert(k.clone(), if origin { serde_json::json!({"value": val, "origin": o.to_string()}) } else { val });
+                        if section == "recipe" && k == "name" {
+                            let shown = serde_json::json!(r.shown);
+                            t.insert("display_name".into(), if origin { serde_json::json!({"value": shown, "origin": o.to_string()}) } else { shown });
+                        }
                     }
                     m.insert(section.clone(), serde_json::Value::Object(t));
                 }
                 println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(m))?);
                 return Ok(());
             }
-            println!("# recipe {} resolved (extends chain: {})", r.name, r.chain.join(" -> "));
+            println!("# recipe {} resolved (extends chain: {})", r.shown, r.chain.iter().map(|n| st.names.shown(n)).collect::<Vec<_>>().join(" -> "));
             for section in SECTIONS {
                 let Some(keys) = r.tables.get(*section) else { continue };
                 println!("\n[{section}]");
                 for (k, (v, o)) in keys {
+                    let v = match v.as_str() {
+                        Some(n) if *section == "recipe" && (k == "name" || k == "extends") => &toml::Value::from(st.names.shown(n)),
+                        _ => v,
+                    };
+                    let o = match o {
+                        Origin::Recipe { name, from } => &Origin::Recipe { name: st.names.shown(name).to_string(), from: from.clone() },
+                        Origin::Set => o,
+                    };
                     let line = format!("{k} = {}", value_text(v));
                     if origin { println!("{line:<52} # {o}") } else { println!("{line}") }
                 }
@@ -498,9 +519,9 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                 // A named serve binary is asked whatever the recipe's backend is.
                 let image = if serve_bin.is_some() { None } else { image_for(r, None, None, own.as_ref()) };
                 match validate(r, serve_bin.as_deref(), image.as_deref(), no_binary) {
-                    Ok(note) => println!("ok      {}{note}", r.name),
+                    Ok(note) => println!("ok      {}{note}", r.shown),
                     Err(e) => {
-                        println!("FAILED  {}: {e:#}", r.name);
+                        println!("FAILED  {}: {e:#}", r.shown);
                         failed += 1;
                     }
                 }
@@ -580,7 +601,7 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
     let r = resolve(&st, &a.recipe, &a.set)?;
     r.check_cross()?;
     if r.experimental() {
-        eprintln!("dgxer: recipe {} is experimental", r.name);
+        eprintln!("dgxer: recipe {} is experimental", r.shown);
     }
     let own = own_container_install()?;
     let backend = plan::backend_for(a.backend.map(Backend::from), &r, own.is_some());
@@ -641,7 +662,7 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
             "prepare" => {
                 image_info(&image, a.pull)?;
                 run_cmd(&plan::prepare_plan(&r, &ctx, &image, a.redo.as_deref())?, repo.as_deref().unwrap())?;
-                println!("prepared {}: dgxer start --recipe {} serves it", plan::out_dir(&r, &ctx)?.display(), r.name);
+                println!("prepared {}: dgxer start --recipe {} serves it", plan::out_dir(&r, &ctx)?.display(), r.shown);
                 Ok(())
             }
             _ => container_start(&r, &ctx, &a, &image),
@@ -745,7 +766,7 @@ fn native_prepare(r: &Resolved, ctx: &Context, a: &StageArgs, repo: &Path, targe
     let c = native_prepare_cmd(r, ctx, repo, &wb, a.redo.as_deref())?;
     native::raise_memlock();
     run_cmd(&c, repo)?;
-    println!("prepared {}: dgxer start --recipe {} serves it", plan::out_dir(r, ctx)?.display(), r.name);
+    println!("prepared {}: dgxer start --recipe {} serves it", plan::out_dir(r, ctx)?.display(), r.shown);
     Ok(())
 }
 
@@ -757,7 +778,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     let out = plan::out_dir(r, ctx)?;
     let wpath = out.join("weights.env");
     let text = std::fs::read_to_string(&wpath)
-        .with_context(|| format!("{} not found: run dgxer prepare --recipe {} first", wpath.display(), r.name))?;
+        .with_context(|| format!("{} not found: run dgxer prepare --recipe {} first", wpath.display(), r.shown))?;
     let we = plan::parse_weights_env(&text)?;
     // The server refuses to boot when its key file is missing; say so here, before anything starts.
     if let Some(missing) = missing_api_key_file(r)? {
@@ -768,13 +789,13 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     // One CARGO_TARGET_DIR for two models holds the binary of the last build.
     let built = settings::Schema::from_binary(&bin)?.family;
     if built != family {
-        bail!("{} is built for {built}, the recipe needs {family}: run dgxer build --recipe {}", bin.display(), r.name);
+        bail!("{} is built for {built}, the recipe needs {family}: run dgxer build --recipe {}", bin.display(), r.shown);
     }
     let ctx = Context { repo: ctx.repo.clone(), env: ctx.env, serve_bin: Some(bin.clone()), look: ctx.look };
     let p = plan::start_plan(r, &ctx, Backend::Native, Some(&we), "")?;
     if let Some(pk) = we.get("PACKED").filter(|v| !v.is_empty()) {
         if !Path::new(pk).is_file() {
-            bail!("the packed weights {pk} (from {}) are missing: run dgxer prepare --recipe {}", wpath.display(), r.name);
+            bail!("the packed weights {pk} (from {}) are missing: run dgxer prepare --recipe {}", wpath.display(), r.shown);
         }
     }
     let dir = native::state_dir(&env)?;
@@ -783,8 +804,8 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     let rp = RunRecord::path(&dir, &r.name);
     if let Ok(old) = RunRecord::read(&rp) {
         match native::liveness(&old) {
-            Liveness::Running => bail!("recipe {} already runs ({}, {}:{}): dgxer stop --recipe {} first", r.name, old.process(), old.host, old.port, r.name),
-            Liveness::Exiting => bail!("recipe {}'s server ({}) is still exiting and can hold its memory: dgxer stop --recipe {} waits for it", r.name, old.process(), r.name),
+            Liveness::Running => bail!("recipe {} already runs ({}, {}:{}): dgxer stop --recipe {} first", r.shown, old.process(), old.host, old.port, r.shown),
+            Liveness::Exiting => bail!("recipe {}'s server ({}) is still exiting and can hold its memory: dgxer stop --recipe {} waits for it", r.shown, old.process(), r.shown),
             _ => {}
         }
     }
@@ -825,7 +846,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
         // exec keeps the pid: the record names this process, which becomes the server.
         rec.pid = std::process::id();
         rec.write(&dir)?;
-        eprintln!("dgxer: starting {} --config {cfg} (pid {}; serving {host}:{port}; dgxer stop --recipe {} stops it)", bin.display(), rec.pid, r.name);
+        eprintln!("dgxer: starting {} --config {cfg} (pid {}; serving {host}:{port}; dgxer stop --recipe {} stops it)", bin.display(), rec.pid, r.shown);
         let err = cmd.exec();
         let _ = std::fs::remove_file(&rp);
         return Err(anyhow!(err).context(format!("running {}", bin.display())));
@@ -848,7 +869,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     eprintln!("dgxer: started {} (pid {}, log {}); waiting for /health on {}:{port}", bin.display(), rec.pid, log.display(), native::probe_host(&host));
     match native::wait_ready(&mut child, &host, port, Duration::from_secs(a.wait)) {
         Ok(t) => {
-            println!("ready in {} s: http://{}:{port} (recipe {}, pid {}; dgxer stop --recipe {} stops it)", t.as_secs(), native::probe_host(&host), r.name, rec.pid, r.name);
+            println!("ready in {} s: http://{}:{port} (recipe {}, pid {}; dgxer stop --recipe {} stops it)", t.as_secs(), native::probe_host(&host), r.shown, rec.pid, r.shown);
             Ok(())
         }
         Err(e) => {
@@ -896,14 +917,14 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
     let out = plan::out_dir(r, ctx)?;
     let wpath = out.join("weights.env");
     let text = std::fs::read_to_string(&wpath)
-        .with_context(|| format!("{} not found: run dgxer prepare --backend container --recipe {} first", wpath.display(), r.name))?;
+        .with_context(|| format!("{} not found: run dgxer prepare --backend container --recipe {} first", wpath.display(), r.shown))?;
     let we = plan::parse_weights_env(&text)?;
     if let Some(missing) = missing_api_key_file(r)? {
         bail!("{}", api_key_help(&missing));
     }
     if let Some(pk) = we.get("PACKED").filter(|v| !v.is_empty()) {
         if !Path::new(pk).is_file() {
-            bail!("the packed weights {pk} (from {}) are missing: run dgxer prepare --backend container --recipe {}", wpath.display(), r.name);
+            bail!("the packed weights {pk} (from {}) are missing: run dgxer prepare --backend container --recipe {}", wpath.display(), r.shown);
         }
     }
     let p = plan::start_plan(r, ctx, Backend::Container, Some(&we), image)?;
@@ -912,7 +933,7 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
     let rp = RunRecord::path(&dir, &r.name);
     if let Ok(old) = RunRecord::read(&rp) {
         if matches!(native::liveness(&old), Liveness::Running | Liveness::Exiting) {
-            bail!("recipe {} already runs ({}:{}): dgxer stop --recipe {} first", r.name, old.host, old.port, r.name);
+            bail!("recipe {} already runs ({}:{}): dgxer stop --recipe {} first", r.shown, old.host, old.port, r.shown);
         }
     }
     let name = plan::container_name(family);
@@ -979,7 +1000,7 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
     loop {
         match native::container_answer(|| native::container_pid(&rec), &host, port, Duration::from_secs(2)) {
             native::Answer::Own => {
-                println!("ready in {} s: http://{}:{port} (recipe {}, container {name}; dgxer stop --recipe {} stops it)", t0.elapsed().as_secs(), native::probe_host(&host), r.name, r.name);
+                println!("ready in {} s: http://{}:{port} (recipe {}, container {name}; dgxer stop --recipe {} stops it)", t0.elapsed().as_secs(), native::probe_host(&host), r.shown, r.shown);
                 if a.foreground {
                     let code = service::wait_container(&id)?;
                     eprintln!("dgxer: the container {name} ended with exit code {code}");
@@ -1000,7 +1021,7 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
             let logs = native::output_of(&["docker", "logs", "--tail", "20", &id]).unwrap_or_default();
             let taken = if other { format!("another process answers /health on {}:{port}; ", native::probe_host(&host)) } else { String::new() };
             let why = if state == Liveness::Running {
-                format!("{taken}no /health 200 from the container within {} s; it still runs (dgxer stop --recipe {})", a.wait, r.name)
+                format!("{taken}no /health 200 from the container within {} s; it still runs (dgxer stop --recipe {})", a.wait, r.shown)
             } else {
                 format!("{taken}the container exited")
             };
@@ -1032,6 +1053,10 @@ fn api_key_help(path: &str) -> String {
 
 fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> Result<()> {
     let dir = native::state_dir(&env)?;
+    // The records say the recipes' keys.
+    let names = names();
+    let recipe = recipe.map(|n| names.key(n));
+    let for_recipe = recipe.map(|n| format!(" for recipe {}", names.shown(n))).unwrap_or_default();
     // Held to the end. A recipe whose first start began after this look has no lock here and is left alone.
     let held = native::hold_starts(&dir, recipe, Duration::from_secs(30))?;
     let (mut recs, mut unreadable): (Vec<(PathBuf, RunRecord)>, Vec<PathBuf>) = (Vec::new(), Vec::new());
@@ -1051,15 +1076,15 @@ fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> 
         None => {
             let (live, stale): (Vec<_>, Vec<_>) = recs.iter().partition(|(_, r)| matches!(native::liveness(r), Liveness::Running | Liveness::Exiting));
             if live.len() > 1 {
-                let names: Vec<&str> = live.iter().map(|(_, r)| r.recipe.as_str()).collect();
-                bail!("several servers run ({}): pass --recipe NAME or --all", names.join(", "));
+                let l: Vec<&str> = live.iter().map(|(_, r)| names.shown(&r.recipe)).collect();
+                bail!("several servers run ({}): pass --recipe NAME or --all", l.join(", "));
             }
             // No server runs: what is left are records of servers that exited on their own. An Other state of a
             // container can also mean that docker did not answer, so those stay.
             if live.is_empty() {
                 for (p, r) in stale.into_iter().filter(|(_, r)| r.container.is_none() || native::liveness(r) == Liveness::Gone) {
                     let _ = std::fs::remove_file(p);
-                    println!("{} had exited; removed its record", r.recipe);
+                    println!("{} had exited; removed its record", names.shown(&r.recipe));
                 }
             }
             live
@@ -1070,23 +1095,24 @@ fn stop_cmd(recipe: Option<&str>, all: bool, timeout: Duration, force: bool) -> 
         let all: Vec<RunRecord> = RunRecord::all(&dir).into_iter().filter_map(|(_, r)| r.ok()).collect();
         let unrecorded = native::unrecorded(&native::running_servers(), &all);
         if unrecorded.is_empty() {
-            println!("no dgxer server is running{}", recipe.map(|n| format!(" for recipe {n}")).unwrap_or_default());
+            println!("no dgxer server is running{for_recipe}");
             return Ok(());
         }
         let l: Vec<String> = unrecorded.iter().map(|(p, e)| format!("pid {p} ({e})")).collect();
-        bail!("no recorded server{}; these run without a dgxer record and are left alone: {}", recipe.map(|n| format!(" for recipe {n}")).unwrap_or_default(), l.join(", "));
+        bail!("no recorded server{for_recipe}; these run without a dgxer record and are left alone: {}", l.join(", "));
     }
     let mut failed = false;
     for (p, r) in pick {
+        let name = names.shown(&r.recipe);
         match native::stop(r, p, timeout, force) {
-            Ok(Stopped::Exited) => println!("stopped {} ({})", r.recipe, r.process()),
-            Ok(Stopped::Killed) => println!("killed {} ({}) after {} s", r.recipe, r.process(), timeout.as_secs()),
-            Ok(Stopped::NotRunning) => println!("{} was not running ({} gone); removed its record", r.recipe, r.process()),
+            Ok(Stopped::Exited) => println!("stopped {name} ({})", r.process()),
+            Ok(Stopped::Killed) => println!("killed {name} ({}) after {} s", r.process(), timeout.as_secs()),
+            Ok(Stopped::NotRunning) => println!("{name} was not running ({} gone); removed its record", r.process()),
             Ok(Stopped::PidReused(e)) => {
-                println!("{} was not running: pid {} now runs {e}, not {} (nothing was signalled); removed its record", r.recipe, r.pid, r.exe)
+                println!("{name} was not running: pid {} now runs {e}, not {} (nothing was signalled); removed its record", r.pid, r.exe)
             }
             Err(e) => {
-                eprintln!("dgxer: {}: {e:#}", r.recipe);
+                eprintln!("dgxer: {name}: {e:#}");
                 failed = true;
             }
         }
@@ -1102,6 +1128,7 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
     let mut servers = Vec::new();
     let mut recorded = Vec::new();
     let running = native::running_servers();
+    let names = names();
     for (p, r) in RunRecord::all(&dir) {
         let Ok(r) = r else {
             servers.push(serde_json::json!({ "record": p.display().to_string(), "error": "unreadable record" }));
@@ -1124,7 +1151,7 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
         let host_pid = (state == "running").then(|| native::container_pid(&r)).flatten();
         let pid = if r.container.is_some() { host_pid.map(|p| native::server_in_container(&running, p).unwrap_or(p)) } else { Some(r.pid) };
         servers.push(serde_json::json!({
-            "recipe": r.recipe, "state": state, "pid": pid, "exe": r.exe, "address": format!("{}:{}", r.host, r.port),
+            "recipe": r.recipe, "display_name": names.shown(&r.recipe), "state": state, "pid": pid, "exe": r.exe, "address": format!("{}:{}", r.host, r.port),
             "health": health, "health_text": health_text, "kernels": kernels, "uptime_s": native::now_secs().saturating_sub(r.started), "log": r.log, "config": r.config,
             "container": r.container,
         }));
@@ -1161,15 +1188,15 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
                 Some(c) => c.to_string(),
                 None => "-".into(),
             };
-            t.push([g("recipe"), g("state"), g("pid"), g("address"), h, format!("{} s", g("uptime_s")), log]);
+            t.push([g("display_name"), g("state"), g("pid"), g("address"), h, format!("{} s", g("uptime_s")), log]);
         }
         print!("{}", aligned(&t));
         for s in &servers {
             if let Some(k) = s.get("kernels").and_then(|v| v.as_str()) {
-                println!("{}: kernels {k}", s["recipe"].as_str().unwrap_or(""));
+                println!("{}: kernels {k}", s["display_name"].as_str().unwrap_or(""));
             }
             for line in s.get("health_text").and_then(|v| v.as_str()).into_iter().flat_map(str::lines) {
-                println!("{}: {line}", s["recipe"].as_str().unwrap_or(""));
+                println!("{}: {line}", s["display_name"].as_str().unwrap_or(""));
             }
         }
     }
@@ -1177,7 +1204,7 @@ fn status_cmd(recipe: Option<&str>, json: bool) -> Result<()> {
         println!("also running without a dgxer record: pid {} ({})", u["pid"], u["exe"].as_str().unwrap_or(""));
     }
     if let Some(s) = stages {
-        println!("recipe {}:", s["recipe"].as_str().unwrap_or(""));
+        println!("recipe {}:", s["display_name"].as_str().unwrap_or(""));
         for (k, v) in s["stages"].as_object().into_iter().flatten() {
             println!("  {k:<8} {}", v.as_str().unwrap_or(""));
         }
@@ -1236,7 +1263,7 @@ fn recipe_stages(name: &str) -> Result<serde_json::Value> {
         }
         None => "no lock file yet (dgxer start writes one)".to_string(),
     };
-    Ok(serde_json::json!({ "recipe": r.name, "stages": { "build": build, "prepare": prepare, "lock": lock } }))
+    Ok(serde_json::json!({ "recipe": r.name, "display_name": r.shown, "stages": { "build": build, "prepare": prepare, "lock": lock } }))
 }
 
 /// The container backend's checks: Docker answers, knows the NVIDIA runtime, and holds the image, built with the recipe's
@@ -1262,6 +1289,45 @@ fn image_checks(r: &Resolved, image: &str) -> Result<Vec<native::Check>> {
         Err(e) => c(Level::Fail, "image", format!("{e:#}")),
     });
     Ok(out)
+}
+
+/// The bytes the recipe's server asks of MemAvailable with image input, from a `--check-memory` run of it: the serve
+/// binary, or `image` without the GPU. None: the server says image input is off. Its settings are written to a
+/// folder of their own, so the weights folder is left as it was.
+fn server_memory_need(r: &Resolved, image: Option<&str>, src: Option<&Path>, serve_bin: Option<&Path>) -> Result<Option<(u64, Option<String>)>> {
+    let family = r.family()?.to_string();
+    let repo = src.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let ctx = Context { repo, env: &env, serve_bin: None, look: &plan::look_at };
+    let weights = plan::out_dir(r, &ctx)?.join("weights.env");
+    let text = std::fs::read_to_string(&weights).with_context(|| format!("the weights are not prepared ({})", weights.display()))?;
+    let we = plan::parse_weights_env(&text)?;
+    let (backend, serve_bin) = match image {
+        Some(_) => (Backend::Container, None),
+        None => {
+            let target = src.map(|p| native::family_target(p, &family, env("CARGO_TARGET_DIR").as_deref()));
+            (Backend::Native, Some(settings::find_tool(Tool::Serve, &family, serve_bin, target.as_deref())?))
+        }
+    };
+    let ctx = Context { serve_bin, ..ctx };
+    let p = plan::start_plan(r, &ctx, backend, Some(&we), image.unwrap_or_default())?;
+    let dir = std::env::temp_dir().join(format!("dgxer-doctor-{}", std::process::id()));
+    std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let (toml, seccomp) = (dir.join("serve.toml"), dir.join("seccomp.json"));
+    let ran = (|| -> Result<std::process::Output> {
+        std::fs::write(&toml, &p.serve_toml)?;
+        std::fs::write(&seccomp, plan::SECCOMP_JSON)?;
+        let c = plan::memory_check_cmd(&p, &toml, &seccomp);
+        let mut command = std::process::Command::new(&c.argv[0]);
+        command.args(&c.argv[1..]).envs(c.env.iter().cloned());
+        command.output().with_context(|| format!("running {}", c.argv[0]))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    let o = ran?;
+    if !o.status.success() {
+        bail!("{}", plan::memory_check_failure(&String::from_utf8_lossy(&o.stderr)));
+    }
+    let printed = String::from_utf8_lossy(&o.stdout);
+    Ok(plan::memory_needed(&printed).map(|needed| (needed, plan::memory_refusal(&printed))))
 }
 
 /// The native backend's checks: the serve binary, the packer, the source tree and what `dgxer build` and `dgxer prepare`
@@ -1318,11 +1384,13 @@ fn doctor_checks(r: &Resolved, backend: Option<Backend>, image: Option<&str>, re
     let smi = native::output_of(&["nvidia-smi", "--query-gpu=name,compute_cap,driver_version,memory.total", "--format=csv,noheader"]);
     checks.extend(native::gpu_checks(smi.as_deref()));
     let want_mem = r.tables.get("requires").and_then(|t| t.get("mem_available_gib")).and_then(|(v, _)| v.as_integer()).unwrap_or(100);
-    match native::mem_available_gib(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default()) {
+    let available = native::mem_available_gib(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    match available {
         Some(g) if g >= want_mem as f64 => checks.push(c(Level::Ok, "memory", format!("{g:.1} GiB available (the recipe wants {want_mem})"))),
-        Some(g) => checks.push(c(Level::Warn, "memory", format!("{g:.1} GiB available, the recipe wants {want_mem}: stop other GPU or memory-heavy work"))),
+        Some(g) => checks.push(c(Level::Warn, "memory", format!("{g:.1} GiB available, the recipe wants {want_mem} so that some memory stays spare while it serves: stop other GPU or memory-heavy work"))),
         None => checks.push(c(Level::Warn, "memory", "cannot read MemAvailable".into())),
     }
+    let memory_line = checks.len() - 1;
     let src = repo_for(repo).ok();
     let own = own_container_install()?;
     let image = image_for(&r, backend, image, own.as_ref());
@@ -1330,6 +1398,20 @@ fn doctor_checks(r: &Resolved, backend: Option<Backend>, image: Option<&str>, re
         Some(i) if serve_bin.is_some() => bail!("--serve-bin applies to the native backend only; this recipe runs from the image {i}"),
         Some(i) => checks.extend(image_checks(&r, i)?),
         None => checks.extend(native_checks(&r, &family, src.as_deref(), serve_bin)),
+    }
+    // With image input on, the recipe's figure is not the test: the server's own start check is asked.
+    // The variable reaches a native server only.
+    let variable = image.is_none().then(|| env("DGX_VISION")).flatten();
+    if plan::image_input_asked(&r, variable.as_deref()) {
+        match server_memory_need(r, image.as_deref(), src.as_deref(), serve_bin) {
+            Ok(Some((needed, refusal))) => checks[memory_line] = native::image_memory_check(available, needed, refusal.as_deref()),
+            // The server says image input is off: the line above stands.
+            Ok(None) => {}
+            Err(e) => {
+                let got = available.map_or_else(|| "MemAvailable unknown".into(), |g| format!("{g:.1} GiB available"));
+                checks[memory_line] = c(Level::Warn, "memory", format!("{got}; image input needs more than the recipe's {want_mem}, and the server could not say how much: {e:#}"));
+            }
+        }
     }
     let hub = native::hub_cache(&env);
     let repo_id = r.str("model", "repo").unwrap_or("");
@@ -1360,7 +1442,13 @@ fn doctor_checks(r: &Resolved, backend: Option<Backend>, image: Option<&str>, re
     match (r.str("serve", "api_key_file").filter(|k| !k.is_empty()), missing_api_key_file(&r)?) {
         (_, Some(p)) => checks.push(c(Level::Fail, "api key", api_key_help(&p).replace('\n', " "))),
         (Some(k), None) => checks.push(c(Level::Ok, "api key", plan::expand_path(k, &env)?)),
-        (None, None) => checks.push(c(Level::Warn, "api key", "none: every route is open; keep the server on 127.0.0.1".into())),
+        (None, None) => {
+            let mut text = "none: every route is open; keep the server on 127.0.0.1".to_string();
+            if setup::host_names_hint(r) {
+                text.push_str(". A host name that the server does not know gets HTTP 403: set allowed_hosts = \"NAME,...\" in [serve]; IP addresses and this machine's name work already");
+            }
+            checks.push(c(Level::Warn, "api key", text));
+        }
     }
     let port = r.tables.get("serve").and_then(|t| t.get("port")).and_then(|(v, _)| v.as_integer());
     let host = r.str("serve", "host").unwrap_or("127.0.0.1").to_string();
@@ -1389,15 +1477,21 @@ fn doctor_checks(r: &Resolved, backend: Option<Backend>, image: Option<&str>, re
 /// `dgxer connect`: a tool's block for the server of `recipe`, else of the one that runs, else of the default recipe.
 fn connect_cmd(tool: &str, recipe: Option<&str>) -> Result<()> {
     let recs: Vec<RunRecord> = RunRecord::all(&native::state_dir(&env)?).into_iter().filter_map(|(_, r)| r.ok()).filter(|r| native::liveness(r) == Liveness::Running).collect();
+    let names = names();
+    let recipe = recipe.map(|n| names.key(n));
     let running = match recipe {
         Some(n) => recs.iter().find(|r| r.recipe == n),
         None => recs.first(),
     };
-    let name = recipe.or(running.map(|r| r.recipe.as_str())).unwrap_or(DEFAULT_RECIPE);
-    let mut s = setup::server_of(&store()?.resolve(name)?, &env)?;
+    let key = recipe.or(running.map(|r| r.recipe.as_str())).unwrap_or(DEFAULT_RECIPE);
+    let name = names.shown(key);
+    let mut s = setup::server_of(&store()?.resolve(key)?, &env)?;
     match running {
-        // A start can have named another address than the recipe.
-        Some(r) => (s.host, s.port) = (r.host.clone(), r.port),
+        // A start can have named another address or another context than the recipe.
+        Some(r) => {
+            (s.host, s.port) = (r.host.clone(), r.port);
+            s.context = native::started_context(r);
+        }
         None => eprintln!("dgxer: no {name} server runs now: dgxer start --recipe {name} --detach starts it"),
     }
     print!("{}", s.block(tool).ok_or_else(|| anyhow!("no block for {tool}"))?);
@@ -1474,7 +1568,7 @@ fn report_cmd(recipe: &str, backend: Option<Backend>, image: Option<&str>, sets:
         .filter_map(|m| Some((*m, report::parse_ended(&native::output_of(&["docker", "inspect", "-f", report::ENDED_FORMAT, &plan::container_name(m)])?)?)))
         .filter(|(_, e)| e.state != "running")
         .collect();
-    let built_in: Vec<&str> = dgx_cli::store::BUILTIN.iter().map(|(n, _)| *n).collect();
+    let built_in: Vec<&str> = BUILTIN.iter().map(|(n, _)| builtin_key(n)).collect();
     let text = report::text(&report::Facts {
         version: env!("DGXER_BUILD_VERSION"),
         install,
@@ -1509,8 +1603,9 @@ fn service_cmd(recipe: &str) -> Result<()> {
     let exe = std::env::current_exe().context("finding this dgxer's path")?;
     // An update moves PREFIX/bin/dgxer to the new release; the versioned path would keep the unit on the old one.
     let bin = update::prefix_of_exe(&exe).map(|p| p.join("bin/dgxer")).unwrap_or(exe);
+    // The key, so that the unit works after a rollback too, and an update finds the unit that an older release made.
     print!("{}", service::unit(&bin, &r.name)?);
-    eprintln!("{}", service::how_to_install(&r.name));
+    eprintln!("{}", service::how_to_install(&r.shown));
     Ok(())
 }
 
@@ -1609,29 +1704,31 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
 
     // Running servers: refused unless --restart (a dry run changes nothing, so it only reports them).
     let dir = native::state_dir(&env)?;
+    let names = names();
     // A container record docker cannot answer for counts as running: it may be.
     let mut live: Vec<(PathBuf, RunRecord)> = Vec::new();
     for (p, r) in RunRecord::all(&dir).into_iter().filter_map(|(p, r)| r.ok().map(|r| (p, r))) {
+        let name = names.shown(&r.recipe);
         match native::liveness(&r) {
             Liveness::Running => live.push((p, r)),
             // Not one to start again: somebody stopped it, or it failed.
-            Liveness::Exiting if !a.dry_run => bail!("the {} server ({}) is still exiting: dgxer stop --recipe {} waits for it; then update", r.recipe, r.process(), r.recipe),
-            Liveness::Other(e) if r.container.is_some() => bail!("cannot tell whether the {} container runs ({e}): fix docker, or dgxer stop --recipe {}, then update", r.recipe, r.recipe),
+            Liveness::Exiting if !a.dry_run => bail!("the {name} server ({}) is still exiting: dgxer stop --recipe {name} waits for it; then update", r.process()),
+            Liveness::Other(e) if r.container.is_some() => bail!("cannot tell whether the {name} container runs ({e}): fix docker, or dgxer stop --recipe {name}, then update"),
             _ => {}
         }
     }
-    let names = live.iter().map(|(_, r)| r.recipe.as_str()).collect::<Vec<_>>().join(", ");
+    let run = live.iter().map(|(_, r)| names.shown(&r.recipe)).collect::<Vec<_>>().join(", ");
     if !live.is_empty() && !a.restart {
         if a.dry_run {
-            println!("note: dgxer servers run ({names}); the update itself would refuse without --restart");
+            println!("note: dgxer servers run ({run}); the update itself would refuse without --restart");
         } else {
-            bail!("dgxer servers run ({names}): stop them (dgxer stop --all), or pass --restart to stop them and start them again after the update");
+            bail!("dgxer servers run ({run}): stop them (dgxer stop --all), or pass --restart to stop them and start them again after the update");
         }
     }
     // --restart on a source install starts native servers again only: the installer builds native binaries, not the
     // release image a container server would need. Refused before anything stops.
     if a.restart && inst.image.is_none() {
-        let ctr: Vec<&str> = live.iter().filter(|(_, r)| r.container.is_some()).map(|(_, r)| r.recipe.as_str()).collect();
+        let ctr: Vec<&str> = live.iter().filter(|(_, r)| r.container.is_some()).map(|(_, r)| names.shown(&r.recipe)).collect();
         if !ctr.is_empty() {
             bail!(
                 "--restart cannot restart container servers ({}): the update builds native binaries, not the release image; stop them (dgxer stop --recipe NAME), update, build the new image (dgxer build --backend container), then start them",
@@ -1708,6 +1805,18 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
         (i, update::installer_args(&inst, &target, a.yes, a.dry_run))
     };
 
+    // A release from before the new names knows the old ones alone. What dgxer wrote says those; a file of the user's own
+    // may not.
+    let to = args.iter().position(|x| x == "--version").and_then(|i| args.get(i + 1)).or(inst.previous.as_ref());
+    if let Some(to) = to.map(|t| update::tag_of(t))
+        && update::version_key(to).is_some_and(|v| v < RENAMED_IN)
+        && let Ok(st) = store()
+    {
+        for (file, new, old) in st.extends_new_names() {
+            println!("note: {file} extends {new}, which {to} does not know: write extends = \"{old}\" there, which every release knows");
+        }
+    }
+
     // Stop the running servers (--restart), then run the installer.
     // If one fails to stop, the installer does not run, and those already stopped start again below.
     let mut restart: Vec<RunRecord> = Vec::new();
@@ -1716,11 +1825,11 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
         for (p, r) in &live {
             match native::stop(r, p, Duration::from_secs(a.timeout), false) {
                 Ok(_) => {
-                    println!("stopped {} for the update", r.recipe);
+                    println!("stopped {} for the update", names.shown(&r.recipe));
                     restart.push(r.clone());
                 }
                 Err(e) => {
-                    stop_err = Some(e.context(format!("{} did not stop; the update did not run", r.recipe)));
+                    stop_err = Some(e.context(format!("{} did not stop; the update did not run", names.shown(&r.recipe))));
                     break;
                 }
             }
@@ -1737,7 +1846,9 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
     if let (Ok(now), Ok(())) = (&after, &ran) {
         if now.current != inst.current {
             println!("dgxer {} -> {}", update::shown(&inst.current), update::shown(&now.current));
-            report_fingerprints(&inst.src(&inst.current), &now.src(&now.current), &now.dgxer_bin());
+            // The newer of the two compares: it knows the recipes, keys and names of both.
+            let newer = update::version_key(update::tag_of(&now.current)) >= update::version_key(update::tag_of(&inst.current));
+            report_fingerprints(&inst.src(&inst.current), &now.src(&now.current), newer.then(|| now.dgxer_bin()).as_deref());
         } else {
             println!("dgxer {} stays installed", update::shown(&now.current));
         }
@@ -1747,14 +1858,15 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
     // servers come back on the release they ran).
     let mut failed = Vec::new();
     for r in &restart {
+        let name = names.shown(&r.recipe);
         let Some(args) = &r.args else {
             let why = if r.cwd.is_some() { "its start arguments set a secret, so they were not recorded" } else { "started before v1.5, so its arguments were not recorded" };
-            println!("{}: {why}: start it again with dgxer start", r.recipe);
+            println!("{name}: {why}: start it again with dgxer start");
             continue;
         };
         let args = service::background_args(args);
         if args.iter().any(|x| x == "--image" || x.starts_with("--image=")) {
-            println!("{}: started with --image, so it runs that image again, not the new release's", r.recipe);
+            println!("{name}: started with --image, so it runs that image again, not the new release's");
         }
         let mut c = std::process::Command::new(prefix.join("bin/dgxer"));
         c.args(&args);
@@ -1763,9 +1875,9 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
         }
         println!("+ dgxer {}", args.join(" "));
         match c.status() {
-            Ok(s) if s.success() => println!("started {} again", r.recipe),
-            Ok(s) => failed.push(format!("{} ({s})", r.recipe)),
-            Err(e) => failed.push(format!("{} ({e})", r.recipe)),
+            Ok(s) if s.success() => println!("started {name} again"),
+            Ok(s) => failed.push(format!("{name} ({s})")),
+            Err(e) => failed.push(format!("{name} ({e})")),
         }
     }
     ran?;
@@ -1776,12 +1888,13 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
     Ok(())
 }
 
-/// Prints the recipes whose build or prepare fingerprint changed between two release trees. The new release's dgxer
-/// compares them, since it knows the new recipe keys; a dgxer from before v1.5 has no --compare, and this one compares.
-fn report_fingerprints(old: &Path, new: &Path, new_bin: &Path) {
+/// Prints the recipes whose build or prepare fingerprint changed between two release trees. `newer`, the newly installed
+/// dgxer when it is the newer release, compares them, since it knows the new recipe keys. Without it this one compares,
+/// as it does when the other has no --compare (before v1.5).
+fn report_fingerprints(old: &Path, new: &Path, newer: Option<&Path>) {
     let (o, n) = (old.display().to_string(), new.display().to_string());
-    let lines = match std::process::Command::new(new_bin).args(["update", "--compare", &o, &n]).output() {
-        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect::<Vec<_>>()),
+    let lines = match newer.map(|b| std::process::Command::new(b).args(["update", "--compare", &o, &n]).output()) {
+        Some(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect::<Vec<_>>()),
         _ => update::compare_trees(old, new, user_dir().as_deref()),
     };
     match lines {

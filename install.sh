@@ -691,6 +691,9 @@ link() {
 
 next_steps() {
 	vdir=$SHARE/versions/$1
+	# The default recipe's name in that release.
+	rel=${1%-container} recipe=qwen4
+	! version_ge "${rel#v}" 1.11 || recipe=qwen4-nvfp4
 	say ""
 	if [ "$DRY_RUN" = 1 ]; then
 		say "Dry run finished; nothing was changed. Without --dry-run this installs dgxer $(shown "$1") in $vdir, linked from $BIN."
@@ -708,12 +711,12 @@ next_steps() {
 		say "Next, on a terminal: it asks which models to run, then downloads, prepares and starts them:"
 		say "  dgxer setup"
 		say "Or without a question:"
-		say "  dgxer setup --yes --recipe qwen4"
+		say "  dgxer setup --yes --recipe $recipe"
 	elif [ -e "$BIN/dgxer" ] || grep -qs '[[:space:]]dgxer$' "$vdir/src/tools/install-bins.txt"; then
 		say "Next: prepare the weights and serve them as the README's quickstart shows ($vdir/src/README.md)."
 		say "To see the settings each configuration uses:"
 		say "  dgxer recipe list"
-		say "  dgxer recipe show qwen4"
+		say "  dgxer recipe show $recipe"
 	else
 		say "This release has no dgxer command. Its README ($vdir/src/README.md) prepares the weights and"
 		say "serves them with Docker images built from that source tree; this script did not build the images."

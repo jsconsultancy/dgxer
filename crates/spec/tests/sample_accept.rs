@@ -810,6 +810,56 @@ fn nonfinite_full_logits_contained() {
     check_nonfinite(&g, "all -Inf, full logits, sampled", &base, |b| b.full.as_mut().unwrap()[3 * v..4 * v].fill(f32::NEG_INFINITY), 3, 0, Some(1));
 }
 
+/// top_p at or near 0 keeps the best allowed token, also when the mask allows none of the 64 candidates: the token is
+/// one that the mask allows, never an id that no code wrote.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn a_top_p_of_zero_keeps_the_best_allowed_token() {
+    let g = gpu();
+    let vocab = 2048usize;
+    let mut rng = Rng(0x7090_0000);
+    let mut b = Batch { nc: 64, vocab: vocab as i32, ..Default::default() };
+    let (mut full, mut mask, mut want, mut what) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for top_k in [0, 20] {
+        for top_p in [0.0f32, 1e-9, 1e-6, 0.9] {
+            for allow in ["no candidate", "one candidate", "everything"] {
+                let s = b.seqs.len() as u32;
+                b.seqs.push(SampleSeq { row_start: s, n_draft: 0, pos0: 70 + s, temperature: 0.8, top_k, top_p, min_p: 0.0, _pad: 0, seed: 0x7090 + s as u64 });
+                b.row_seq.push(s);
+                b.draft_tok.push(0);
+                let l = peaked_logits(&mut rng, vocab, 1.0);
+                let (cl, ci) = top_candidates(&l, 64);
+                let ok = |x: usize| match allow {
+                    "no candidate" => !ci.contains(&(x as i32)),
+                    "one candidate" => x as i32 == ci[20] || !ci.contains(&(x as i32)),
+                    _ => true,
+                };
+                let mut m = vec![0u32; vocab / 32];
+                (0..vocab).filter(|x| ok(*x)).for_each(|x| m[x / 32] |= 1 << (x % 32));
+                want.push((0..vocab).filter(|x| ok(*x)).max_by(|a, b| l[*a].total_cmp(&l[*b]).then(b.cmp(a))).unwrap() as i32);
+                what.push((format!("top_k {top_k}, top_p {top_p}, {allow}"), top_p < 0.5));
+                b.cand_logit.extend(cl);
+                b.cand_id.extend(ci);
+                full.extend(l);
+                mask.extend(m);
+            }
+        }
+    }
+    b.full = Some(full);
+    b.mask = Some(mask.clone());
+    let r = g.run_with_last(&b, 1, Some(&vec![5; b.seqs.len()]));
+    let mut bad = 0;
+    for (s, (name, best_only)) in what.iter().enumerate() {
+        let (t, x) = (r.last_token[s], r.tokens(s).first().copied());
+        let allowed = (0..vocab as i32).contains(&t) && mask[s * vocab / 32 + t as usize / 32] >> (t % 32) & 1 == 1;
+        if r.rows[s].status != STATUS_OK || x != Some(t) || !allowed || r.rows[s].argmax != want[s] || (*best_only && t != want[s]) {
+            println!("BAD  {name}: token {t}, argmax {}, status {}, list of {}; the best allowed token is {}", r.rows[s].argmax, r.rows[s].status, r.rows[s].n, want[s]);
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "of {} cases", what.len());
+}
+
 // ---- early launch --------------------------------------------------------------
 
 /// The 32-bit words of a slice.

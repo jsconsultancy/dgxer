@@ -249,9 +249,47 @@ mod tests {
         Some(Tokenizer::from_file(&path).expect("checkpoint tokenizer.json loads"))
     }
 
-    const FILLED: usize = 248_077;
-    const SPECIAL_IDS: [std::ops::RangeInclusive<usize>; 2] = [248_044..=248_057, 248_070..=248_076];
-    const ADDED_IDS: std::ops::RangeInclusive<usize> = 248_058..=248_069;
+    /// What a model's table holds past the ordinary tokens (ids below 248,044, the same number in both), and its
+    /// digest. Both columns are computed from the checkpoint's tokenizer.json alone, by the rules of the module's doc.
+    struct Expected {
+        special: [std::ops::RangeInclusive<usize>; 2],
+        added: std::ops::RangeInclusive<usize>,
+        /// Numbers of special, added and empty entries.
+        counts: [usize; 3],
+        stream_len: usize,
+        entry_bytes: usize,
+        digest: u64,
+    }
+
+    const QWEN38: Expected = Expected {
+        special: [248_044..=248_057, 248_070..=248_076],
+        added: 248_058..=248_069,
+        counts: [21, 12, 243],
+        stream_len: 2_836_764,
+        entry_bytes: 1_843_484,
+        digest: 0x7073_fb76_9131_d3f3,
+    };
+
+    /// Qwen4's tokenizer marks the tool and think tokens special, and names the ids from 248,077 as reserved tokens.
+    const QWEN4: Expected = Expected {
+        special: [248_044..=248_059, 248_066..=248_319],
+        added: 248_060..=248_065,
+        counts: [270, 6, 0],
+        stream_len: 2_842_839,
+        entry_bytes: 1_849_559,
+        digest: 0x4e46_e0d7_1b4a_621e,
+    };
+
+    /// Whether the checkpoint is Qwen4's, by the `model_type` of its `config.json`.
+    fn qwen4() -> bool {
+        let path = dgx_model::default_checkpoint_dir().expect("a tokenizer was loaded").join("config.json");
+        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path).expect("the checkpoint's config.json")).unwrap();
+        config["model_type"] == "qwen4_moe"
+    }
+
+    fn expected() -> Expected {
+        if qwen4() { QWEN4 } else { QWEN38 }
+    }
 
     #[test]
     fn table_matches_spec_entries() {
@@ -272,12 +310,18 @@ mod tests {
         assert_eq!(table[248_046], marked("<|im_end|>"));
         assert_eq!(table[248_072], marked("<tts_pad>"));
         assert_eq!(table[248_076], marked("<|audio_pad|>"));
-        assert_eq!(table[248_058], b"<tool_call>".to_vec());
-        assert_eq!(table[248_059], b"</tool_call>".to_vec());
-        assert_eq!(table[248_068], b"<think>".to_vec());
-        assert_eq!(table[248_069], b"</think>".to_vec());
-        assert!(table[248_077].is_empty());
-        assert!(table[248_319].is_empty());
+        let protocol = |text: &str| if qwen4() { marked(text) } else { text.as_bytes().to_vec() };
+        assert_eq!(table[248_058], protocol("<tool_call>"));
+        assert_eq!(table[248_059], protocol("</tool_call>"));
+        assert_eq!(table[248_068], protocol("<think>"));
+        assert_eq!(table[248_069], protocol("</think>"));
+        if qwen4() {
+            assert_eq!(table[248_077], marked("<|reserved_token_248077|>"));
+            assert_eq!(table[248_319], marked("<|reserved_token_248319|>"));
+        } else {
+            assert!(table[248_077].is_empty());
+            assert!(table[248_319].is_empty());
+        }
         assert_eq!(tok.im_end, 248_046);
     }
 
@@ -288,17 +332,19 @@ mod tests {
         assert_eq!(entries.len(), MODEL_VOCAB as usize);
 
         let count = |kind: EntryKind| entries.iter().filter(|(k, _)| *k == kind).count();
+        let e = expected();
+        let [special, added, empty] = e.counts;
         assert_eq!(count(EntryKind::Ordinary), 248_044);
-        assert_eq!(count(EntryKind::Added), 12);
-        assert_eq!(count(EntryKind::Special), 21);
-        assert_eq!(count(EntryKind::Empty), 243);
+        assert_eq!(count(EntryKind::Added), added);
+        assert_eq!(count(EntryKind::Special), special);
+        assert_eq!(count(EntryKind::Empty), empty);
 
         for (id, (kind, bytes)) in entries.iter().enumerate() {
             let want = if id < 248_044 {
                 EntryKind::Ordinary
-            } else if ADDED_IDS.contains(&id) {
+            } else if e.added.contains(&id) {
                 EntryKind::Added
-            } else if SPECIAL_IDS.iter().any(|r| r.contains(&id)) {
+            } else if e.special.iter().any(|r| r.contains(&id)) {
                 EntryKind::Special
             } else {
                 EntryKind::Empty
@@ -312,7 +358,7 @@ mod tests {
 
         let distinct: HashSet<&[u8]> =
             entries.iter().map(|(_, b)| b.as_slice()).filter(|b| !b.is_empty()).collect();
-        assert_eq!(distinct.len(), FILLED);
+        assert_eq!(distinct.len(), MODEL_VOCAB as usize - empty);
 
         let longest = entries.iter().map(|(_, b)| b.len()).max().unwrap();
         assert_eq!(longest, 128);
@@ -355,9 +401,10 @@ mod tests {
             stream_len += 4 + body.len();
             entry_bytes += body.len();
         }
-        assert_eq!(stream_len, 2_836_764);
-        assert_eq!(entry_bytes, 1_843_484);
-        assert_eq!(hash, 0x7073_fb76_9131_d3f3);
+        let e = expected();
+        assert_eq!(stream_len, e.stream_len);
+        assert_eq!(entry_bytes, e.entry_bytes);
+        assert_eq!(hash, e.digest);
     }
 
     /// The parser specification, section 7.4.

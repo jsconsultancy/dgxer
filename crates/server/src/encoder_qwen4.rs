@@ -9,6 +9,9 @@
 //!
 //! Values are [`Py`] (Python's `json` model): integers of any size, insertion-ordered objects.
 
+use std::borrow::Cow;
+
+use crate::api::omitted;
 use crate::pyjson::{Py, is_py_space, loads, py_strip};
 
 /// One encoder output unit (§1). Never empty, never merged or split after it is produced.
@@ -19,7 +22,8 @@ pub struct Segment {
     pub special: bool,
 }
 
-/// Why a request is refused; the server answers HTTP 400 with [`Refusal::message`] and [`Refusal::param`].
+/// Why a request is refused; the server answers HTTP 400 with [`Refusal::message`] and [`Refusal::param`], except
+/// for [`RefusalClass::Internal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalClass {
     /// `enable_thinking` and `reasoning_effort` disagree (§3; the 8 `thinking-*` refusals).
@@ -37,7 +41,7 @@ pub enum RefusalClass {
     ArgumentsItemNotObject,
     /// D2: an integer outside the 64-bit range in tool arguments (`ext_args-002`, `-007`).
     IntOutOfRange,
-    /// D1: an image or video content part (`ext_unknown-001`, `-002`).
+    /// D1: an image or video content part with vision off (`ext_unknown-001`, `-002`).
     MediaPart,
     /// R1: NaN or an infinity in tool arguments or tool schemas.
     NonFinite,
@@ -45,6 +49,9 @@ pub enum RefusalClass {
     ToolForm,
     /// A value of the wrong shape (a message that is not an object, content that is a number, ...).
     Malformed,
+    /// Not the request's fault: the caller's [`Settings::pictures`] do not match the request's picture parts.
+    /// HTTP 500.
+    Internal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +85,9 @@ pub struct Settings<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub preserve_thinking: Option<bool>,
     pub add_generation_prompt: bool,
+    /// Vision on: the token count of each picture part of the user and tool messages, in the order the parts appear
+    /// in the request. `None` is vision off: a picture or video part is refused.
+    pub pictures: Option<&'a [usize]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +95,11 @@ pub struct Encoded {
     pub segments: Vec<Segment>,
     /// The effective effort (§3), one of [`EFFORTS`].
     pub effort: &'static str,
+    /// For each picture, the index of its segment in `segments`. Entry k belongs to `Settings::pictures[k]`, the k-th
+    /// picture in request order, which is the order in which `api::qwen4_pictures` returns the pictures' data. The
+    /// values need not ascend: tool results can be rendered in an order other than the request's. A caller that hands
+    /// the data on in prompt order, as `ChatPrep::media` is, sorts it by these indices.
+    pub pictures: Vec<usize>,
 }
 
 /// §3: the effective effort, or the thinking-conflict / unknown-effort refusal.
@@ -120,18 +135,46 @@ const TOOLS_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exac
 const TOOLS_EXAMPLE: &str = "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
 
 #[derive(Default)]
-struct Out(Vec<Segment>);
+struct Out {
+    segments: Vec<Segment>,
+    /// Vision is on ([`Settings::pictures`] is given).
+    vision: bool,
+    /// Each picture as (its message and part in the request, the index of its segment).
+    pictures: Vec<((usize, usize), usize)>,
+}
 
 impl Out {
     /// A protocol literal (§2).
     fn s(&mut self, text: &str) {
-        self.0.push(Segment { text: text.to_string(), special: true });
+        self.segments.push(Segment { text: text.to_string(), special: true });
     }
     /// A text segment; empty texts are never emitted (§1).
     fn t(&mut self, text: &str) {
         if !text.is_empty() {
-            self.0.push(Segment { text: text.to_string(), special: false });
+            self.segments.push(Segment { text: text.to_string(), special: false });
         }
+    }
+    /// The segment of the picture at `messages.{i}.content.{j}`, empty until [`Out::fill_pictures`].
+    fn picture(&mut self, i: usize, j: usize) {
+        self.pictures.push(((i, j), self.segments.len()));
+        self.s("");
+    }
+    /// Writes each picture's segment from its token count and returns the segment indices. `counts` are in request
+    /// order; the render order of tool results can differ ([`tool_order`]).
+    fn fill_pictures(&mut self, counts: &[usize]) -> Result<Vec<usize>, Refusal> {
+        self.pictures.sort_unstable();
+        let zeros = counts.iter().filter(|&&n| n == 0).count();
+        if counts.len() != self.pictures.len() || zeros > 0 {
+            return Err(refuse(
+                RefusalClass::Internal,
+                "messages",
+                format!("internal error: {} picture parts, {} picture token counts, {zeros} of them 0", self.pictures.len(), counts.len()),
+            ));
+        }
+        for (&n, &(_, at)) in counts.iter().zip(&self.pictures) {
+            self.segments[at].text = format!("<|vision_start|>{}<|vision_end|>", "<|image_pad|>".repeat(n));
+        }
+        Ok(self.pictures.iter().map(|&(_, at)| at).collect())
     }
 }
 
@@ -160,7 +203,7 @@ fn role_of(m: &[(String, Py)]) -> Option<&str> {
 /// Encodes a request (§3-§7). `tools`: `None` or an empty list gives no tools section (§5).
 pub fn encode(messages: &[Py], tools: Option<&[Py]>, s: &Settings) -> Result<Encoded, Refusal> {
     let effort = effective_effort(s)?;
-    let mut out = Out::default();
+    let mut out = Out { vision: s.pictures.is_some(), ..Out::default() };
     // §3: the first block is always the system block with the effort line; §5: the tools section inside it.
     out.s("<|im_start|>system\n");
     out.t(&format!("Reasoning effort is set to {effort}."));
@@ -202,12 +245,12 @@ pub fn encode(messages: &[Py], tools: Option<&[Py]>, s: &Settings) -> Result<Enc
         match role_of(m).unwrap_or_default() {
             "system" | "developer" => {
                 out.s("<|im_start|>system\n");
-                plain_content(&mut out, get(m, "content"), i)?;
+                plain_content(&mut out, get(m, "content"), i, false)?;
                 out.s("<|im_end|>\n");
             }
             "user" => {
                 out.s("<|im_start|>user\n");
-                plain_content(&mut out, get(m, "content"), i)?;
+                plain_content(&mut out, get(m, "content"), i, true)?;
                 out.s("<|im_end|>\n");
             }
             "assistant" => {
@@ -222,7 +265,7 @@ pub fn encode(messages: &[Py], tools: Option<&[Py]>, s: &Settings) -> Result<Enc
                 }
                 for k in tool_order(&dicts, i, j) {
                     out.s("<|im_start|>tool\n");
-                    plain_content(&mut out, get(dicts[k], "content"), k)?;
+                    plain_content(&mut out, get(dicts[k], "content"), k, true)?;
                     out.s("\n<|im_end|>\n");
                 }
                 i = j;
@@ -239,11 +282,26 @@ pub fn encode(messages: &[Py], tools: Option<&[Py]>, s: &Settings) -> Result<Enc
             out.s("</think>");
         }
     }
-    Ok(Encoded { segments: out.0, effort })
+    let pictures = match s.pictures {
+        Some(counts) => out.fill_pictures(counts)?,
+        None => Vec::new(),
+    };
+    Ok(Encoded { segments: out.segments, effort, pictures })
+}
+
+/// What a part carries, read as Qwen3.8's routes read it ([`crate::api::part_kind`]): `None` for text, and for a
+/// part that carries no media this encoder knows.
+fn media(p: &Py) -> Option<&'static str> {
+    let Py::Dict(d) = p else { return None };
+    let ty = match get(d, "type") {
+        Some(Py::Str(t)) => Some(t.as_str()),
+        _ => None,
+    };
+    crate::api::part_kind(ty, |k| has(d, k)).ok().flatten()
 }
 
 /// The text of one content part (§4): a bare string or `{"type": "text", "text": ...}`. D1: image and video parts
-/// are refused; any other part is refused too.
+/// are refused; any other part is refused too. With vision on, media parts do not reach it ([`piece`]).
 fn part_text(p: &Py, i: usize, j: usize) -> Result<&str, Refusal> {
     let bad = |m: String| refuse(RefusalClass::Malformed, "messages", format!("messages.{i}.content.{j}: {m}"));
     match p {
@@ -265,8 +323,28 @@ fn part_text(p: &Py, i: usize, j: usize) -> Result<&str, Refusal> {
     }
 }
 
-/// System, developer, user and tool content (§4): not stripped; a list gives one segment per part.
-fn plain_content(out: &mut Out, c: Option<&Py>, i: usize) -> Result<(), Refusal> {
+/// One part's text: with vision on, a media part is its [`omitted`] note.
+fn piece(p: &Py, i: usize, j: usize, vision: bool) -> Result<Cow<'_, str>, Refusal> {
+    Ok(match media(p).filter(|_| vision) {
+        Some(kind) => Cow::Owned(omitted(kind, true)),
+        None => Cow::Borrowed(part_text(p, i, j)?),
+    })
+}
+
+/// With vision on, a content list that holds media and no picture to place is one string, as Qwen3.8's route writes
+/// it: each media part its note, the parts joined with blank lines. `None` for every other list.
+fn noted(parts: &[Py], i: usize, vision: bool) -> Result<Option<String>, Refusal> {
+    if !vision || parts.iter().all(|p| media(p).is_none()) {
+        return Ok(None);
+    }
+    let pieces = parts.iter().enumerate().map(|(j, p)| piece(p, i, j, vision)).collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(pieces.join("\n\n")))
+}
+
+/// System, developer, user and tool content (§4): not stripped; a list gives one segment per part. With vision on, a
+/// user or tool message (`takes_pictures`) gives each picture a segment of its own, and media that is not placed is
+/// a note ([`noted`] where no picture is placed).
+fn plain_content(out: &mut Out, c: Option<&Py>, i: usize, takes_pictures: bool) -> Result<(), Refusal> {
     match c {
         None | Some(Py::Null) => Ok(()),
         Some(Py::Str(s)) => {
@@ -274,8 +352,17 @@ fn plain_content(out: &mut Out, c: Option<&Py>, i: usize) -> Result<(), Refusal>
             Ok(())
         }
         Some(Py::List(parts)) => {
+            let places = takes_pictures && out.vision && parts.iter().any(|p| media(p) == Some("image"));
+            if !places && let Some(text) = noted(parts, i, out.vision)? {
+                out.t(&text);
+                return Ok(());
+            }
             for (j, p) in parts.iter().enumerate() {
-                out.t(part_text(p, i, j)?);
+                if places && media(p) == Some("image") {
+                    out.picture(i, j);
+                } else {
+                    out.t(&piece(p, i, j, out.vision)?);
+                }
             }
             Ok(())
         }
@@ -285,12 +372,12 @@ fn plain_content(out: &mut Out, c: Option<&Py>, i: usize) -> Result<(), Refusal>
 
 /// The reasoning of an assistant message (§4): `reasoning_content` when the key is present (even null or ""),
 /// else `reasoning`; a part list is joined with no separator; stripped; `None` when empty.
-fn reasoning(m: &[(String, Py)], i: usize) -> Result<Option<String>, Refusal> {
+fn reasoning(m: &[(String, Py)], i: usize, vision: bool) -> Result<Option<String>, Refusal> {
     let v = if has(m, "reasoning_content") { get(m, "reasoning_content") } else { get(m, "reasoning") };
     let text = match v {
         None | Some(Py::Null) => return Ok(None),
         Some(Py::Str(s)) => s.clone(),
-        Some(Py::List(parts)) => parts.iter().enumerate().map(|(j, p)| part_text(p, i, j)).collect::<Result<Vec<_>, _>>()?.concat(),
+        Some(Py::List(parts)) => parts.iter().enumerate().map(|(j, p)| piece(p, i, j, vision)).collect::<Result<Vec<_>, _>>()?.concat(),
         Some(_) => {
             return Err(refuse(RefusalClass::Malformed, "messages", format!("messages.{i}: reasoning must be a string, a list of parts or null")));
         }
@@ -302,10 +389,17 @@ fn reasoning(m: &[(String, Py)], i: usize) -> Result<Option<String>, Refusal> {
 /// Assistant content (§4): stripped at the outer edges of the joined text; a list keeps its part boundaries and
 /// drops parts that become empty (`ext_parts-000`; R4).
 fn assistant_content(out: &mut Out, c: Option<&Py>, i: usize) -> Result<(), Refusal> {
+    let note;
     let texts: Vec<&str> = match c {
         None | Some(Py::Null) => return Ok(()),
         Some(Py::Str(s)) => vec![s.as_str()],
-        Some(Py::List(parts)) => parts.iter().enumerate().map(|(j, p)| part_text(p, i, j)).collect::<Result<_, _>>()?,
+        Some(Py::List(parts)) => match noted(parts, i, out.vision)? {
+            Some(text) => {
+                note = text;
+                vec![note.as_str()]
+            }
+            None => parts.iter().enumerate().map(|(j, p)| part_text(p, i, j)).collect::<Result<_, _>>()?,
+        },
         Some(_) => {
             return Err(refuse(RefusalClass::Malformed, "messages", format!("messages.{i}.content must be a string, a list of parts or null")));
         }
@@ -329,7 +423,7 @@ fn assistant_content(out: &mut Out, c: Option<&Py>, i: usize) -> Result<(), Refu
 fn assistant(out: &mut Out, m: &[(String, Py)], keep: bool, i: usize) -> Result<(), Refusal> {
     out.s("<|im_start|>assistant\n");
     out.s("<think>");
-    if keep && let Some(r) = reasoning(m, i)? {
+    if keep && let Some(r) = reasoning(m, i, out.vision)? {
         out.t(&r);
     }
     out.s("</think>");
@@ -660,6 +754,212 @@ mod tests {
         }
         let m = msgs(r#"[{"role":"user","content":[{"type":"audio"}]}]"#);
         assert_eq!(encode(&m, None, &st()).unwrap_err().class, RefusalClass::Malformed);
+    }
+
+    /// A picture of `n` tokens, spelled here apart from the encoder's own.
+    fn pic(n: usize) -> String {
+        format!("<|vision_start|>{}<|vision_end|>", "<|image_pad|>".repeat(n))
+    }
+
+    const PIC: &str = r#"{"type":"image_url","image_url":{"url":"data:,"}}"#;
+
+    fn seeing(counts: &[usize]) -> Settings<'_> {
+        Settings { pictures: Some(counts), ..st() }
+    }
+
+    #[test]
+    fn picture_grids() {
+        let m = msgs(&format!(r#"[{{"role":"user","content":[{PIC}]}}]"#));
+        // Grid height and width in 16-pixel patches, and the token count.
+        for (h, w, n) in [(8, 34, 68), (14, 20, 70), (38, 50, 475), (48, 64, 768), (68, 120, 2040)] {
+            assert_eq!(crate::vision::image_tokens(h * 16, w * 16), n);
+            let e = encode(&m, None, &seeing(&[n])).unwrap();
+            let p = pic(n);
+            assert_eq!(
+                texts(&e),
+                vec![
+                    ("<|im_start|>system\n", true),
+                    ("Reasoning effort is set to high.", false),
+                    ("<|im_end|>\n", true),
+                    ("<|im_start|>user\n", true),
+                    (p.as_str(), true),
+                    ("<|im_end|>\n", true),
+                    ("<|im_start|>assistant\n", true),
+                    ("<think>", true),
+                ]
+            );
+            assert_eq!(e.pictures, [4]);
+        }
+    }
+
+    #[test]
+    fn pictures_stand_in_part_order() {
+        let body = |parts: &str, counts: &[usize]| {
+            let m = msgs(&format!(r#"[{{"role":"user","content":[{parts}]}}]"#));
+            let e = encode(&m, None, &seeing(counts)).unwrap();
+            let start = e.segments.iter().position(|s| s.text == "<|im_start|>user\n").unwrap() + 1;
+            let end = start + e.segments[start..].iter().position(|s| s.text == "<|im_end|>\n").unwrap();
+            (e.segments[start..end].iter().map(|s| (s.text.clone(), s.special)).collect::<Vec<_>>(), e.pictures)
+        };
+        let t = |x: &str| format!(r#"{{"type":"text","text":"{x}"}}"#);
+        let (got, at) = body(&[t("before"), PIC.to_string(), t("after")].join(","), &[68]);
+        assert_eq!(got, [("before".to_string(), false), (pic(68), true), ("after".to_string(), false)]);
+        assert_eq!(at, [5]);
+        // Three in a row, one of each picture type, no data read.
+        let three = [PIC, r#"{"type":"image"}"#, r#"{"type":"input_image","image_url":7}"#].join(",");
+        let (got, at) = body(&three, &[68, 70, 760]);
+        assert_eq!(got, [(pic(68), true), (pic(70), true), (pic(760), true)]);
+        assert_eq!(at, [4, 5, 6]);
+        // The whole prompt of the three-picture example, effort off.
+        let m = msgs(&format!(r#"[{{"role":"user","content":[{three},{}]}}]"#, t("Say in one line for each picture what it shows.")));
+        let e = encode(&m, None, &Settings { reasoning_effort: Some("off"), ..seeing(&[68, 70, 760]) }).unwrap();
+        assert_eq!(
+            e.segments.iter().map(|s| s.text.as_str()).collect::<String>(),
+            format!(
+                "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n{}{}{}Say in one line for each picture what it shows.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+                pic(68),
+                pic(70),
+                pic(760)
+            )
+        );
+    }
+
+    /// Request text that spells a picture marker stays plain text, beside a real picture, in every role.
+    #[test]
+    fn spelled_picture_markers_stay_text() {
+        const S: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+        let m = msgs(&format!(
+            r#"[{{"role":"system","content":"{S}"}},
+                {{"role":"user","content":["{S}",{PIC},{{"type":"text","text":"{S}"}}]}},
+                {{"role":"assistant","content":"{S}","reasoning_content":"{S}"}},
+                {{"role":"tool","content":[{PIC},"{S}"]}},
+                {{"role":"developer","content":["{S}"]}}]"#
+        ));
+        let e = encode(&m, None, &seeing(&[2, 3])).unwrap();
+        let marked: Vec<(&str, bool)> = texts(&e).into_iter().filter(|(t, _)| t.contains("<|vision_") || t.contains("<|image_pad|>")).collect();
+        let (a, b) = (pic(2), pic(3));
+        assert_eq!(marked, [(S, false), (S, false), (a.as_str(), true), (S, false), (S, false), (S, false), (b.as_str(), true), (S, false), (S, false)]);
+    }
+
+    #[test]
+    fn vision_off_refusal_is_unchanged() {
+        for t in ["image_url", "image", "input_image", "video", "video_url"] {
+            for role in ["system", "developer", "user", "assistant", "tool"] {
+                let m = msgs(&format!(r#"[{{"role":"{role}","content":["x",{{"type":"{t}"}}]}}]"#));
+                assert_eq!(
+                    encode(&m, None, &st()).unwrap_err(),
+                    Refusal {
+                        class: RefusalClass::MediaPart,
+                        param: "messages",
+                        message: "messages.0.content.1: image/video input not supported by this build".into(),
+                    },
+                    "{role} {t}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn picture_count_mismatch_is_refused() {
+        let two = msgs(&format!(r#"[{{"role":"user","content":[{PIC},{PIC}]}}]"#));
+        let none = msgs(r#"[{"role":"user","content":"x"}]"#);
+        for (m, counts) in [(&two, &[][..]), (&two, &[68][..]), (&two, &[68, 70, 1][..]), (&two, &[68, 0][..]), (&none, &[68][..])] {
+            let r = encode(m, None, &seeing(counts)).unwrap_err();
+            assert_eq!((r.class, r.param), (RefusalClass::Internal, "messages"), "{counts:?}");
+            assert!(r.message.starts_with("internal error: "), "{}", r.message);
+        }
+        assert!(encode(&none, None, &seeing(&[])).unwrap().pictures.is_empty());
+    }
+
+    /// The segments between `<|im_start|>{role}` and `<|im_end|>` of a message with `parts`, with vision on.
+    fn content_of(role: &str, parts: &str, counts: &[usize]) -> Vec<(String, bool)> {
+        let m = msgs(&format!(r#"[{{"role":"user","content":"q"}},{{"role":"{role}","content":[{parts}]}}]"#));
+        let e = encode(&m, None, &Settings { add_generation_prompt: false, ..seeing(counts) }).unwrap();
+        let open = format!("<|im_start|>{}\n", if role == "developer" { "system" } else { role });
+        let mut after: &[Segment] = &e.segments[e.segments.iter().rposition(|s| s.text == open).unwrap() + 1..];
+        if role == "assistant" {
+            after = &after[2..]; // the empty think block
+        }
+        let end = after.iter().position(|s| s.text.ends_with("<|im_end|>\n") || s.text == "<|im_end|>").unwrap();
+        after[..end].iter().map(|s| (s.text.clone(), s.special)).collect()
+    }
+
+    fn note(kind: &str) -> String {
+        match kind {
+            "image" => "[image omitted: this server reads images in user messages and tool results]".into(),
+            _ => format!("[{kind} omitted: this server accepts text and images]"),
+        }
+    }
+
+    #[test]
+    fn picture_in_a_tool_message() {
+        let tool = msgs(&format!(r#"[{{"role":"tool","content":["shot",{PIC}]}}]"#));
+        let e = encode(&tool, None, &seeing(&[68])).unwrap();
+        assert_eq!(e.segments[e.pictures[0]], Segment { text: pic(68), special: true });
+        assert_eq!(e.segments[e.pictures[0] - 2..e.pictures[0]].iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["<|im_start|>tool\n", "shot"]);
+        assert_eq!(e.segments[e.pictures[0] + 1].text, "\n<|im_end|>\n");
+    }
+
+    /// With vision on, a picture outside a user or tool message is a note, not one of the counted pictures.
+    #[test]
+    fn picture_in_another_role_is_a_note() {
+        for role in ["system", "developer", "assistant"] {
+            let parts = format!(r#"{{"type":"text","text":"a"}},{PIC},{{"type":"text","text":"b"}}"#);
+            assert_eq!(content_of(role, &parts, &[]), [(format!("a\n\n{}\n\nb", note("image")), false)], "{role}");
+            let m = msgs(&format!(r#"[{{"role":"{role}","content":[{PIC}]}}]"#));
+            assert_eq!(encode(&m, None, &seeing(&[68])).unwrap_err().class, RefusalClass::Internal, "{role}");
+        }
+        let m = msgs(&format!(r#"[{{"role":"assistant","content":"x","reasoning_content":["r ",{PIC}]}}]"#));
+        let e = encode(&m, None, &seeing(&[])).unwrap();
+        assert!(e.segments.iter().any(|s| s.text == format!("r {}", note("image")) && !s.special));
+    }
+
+    #[test]
+    fn video_audio_and_files_are_notes_with_vision() {
+        let kinds = [("video", "video"), ("video_url", "video"), ("input_audio", "audio"), ("audio", "audio"), ("audio_url", "audio"), ("file", "file"), ("input_file", "file")];
+        for (ty, kind) in kinds {
+            let parts = format!(r#""a",{{"type":"{ty}"}}"#);
+            for role in ["system", "developer", "user", "assistant", "tool"] {
+                assert_eq!(content_of(role, &parts, &[]), [(format!("a\n\n{}", note(kind)), false)], "{role} {ty}");
+            }
+            // Beside a picture the parts stay apart, with nothing added between them.
+            let parts = format!(r#""a",{{"type":"{ty}"}},{PIC}"#);
+            for role in ["user", "tool"] {
+                assert_eq!(content_of(role, &parts, &[2]), [("a".to_string(), false), (note(kind), false), (pic(2), true)], "{role} {ty}");
+            }
+        }
+        // An untyped video part is one too; a type no route knows is still refused.
+        assert_eq!(content_of("user", r#"{"video":"x"}"#, &[]), [(note("video"), false)]);
+        let m = msgs(r#"[{"role":"user","content":[{"type":"sound"}]}]"#);
+        assert_eq!(encode(&m, None, &seeing(&[])).unwrap_err().class, RefusalClass::Malformed);
+    }
+
+    #[test]
+    fn picture_part_without_a_type_is_taken() {
+        for part in [r#"{"image_url":{"url":"data:,"}}"#, r#"{"image":"data:,"}"#] {
+            for role in ["user", "tool"] {
+                assert_eq!(content_of(role, part, &[5]), [(pic(5), true)], "{role} {part}");
+            }
+            // With vision off it is refused as it was.
+            let m = msgs(&format!(r#"[{{"role":"user","content":[{part}]}}]"#));
+            let r = encode(&m, None, &st()).unwrap_err();
+            assert_eq!((r.class, r.message.as_str()), (RefusalClass::Malformed, "messages.0.content.0: content part has no type"));
+        }
+    }
+
+    /// Counts follow the request's part order, also when tool results are rendered in call order.
+    #[test]
+    fn pictures_in_reordered_tool_results() {
+        let m = msgs(&format!(
+            r#"[{{"role":"user","content":[{PIC}]}},
+                {{"role":"assistant","tool_calls":[{{"id":"c0","function":{{"name":"f"}}}},{{"id":"c1","function":{{"name":"g"}}}}]}},
+                {{"role":"tool","tool_call_id":"c1","content":[{PIC}]}},
+                {{"role":"tool","tool_call_id":"c0","content":[{PIC}]}}]"#
+        ));
+        let e = encode(&m, None, &seeing(&[1, 2, 3])).unwrap();
+        let got: Vec<&str> = e.pictures.iter().map(|&i| e.segments[i].text.as_str()).collect();
+        assert_eq!(got, [pic(1), pic(2), pic(3)]);
+        assert!(e.pictures[0] < e.pictures[2] && e.pictures[2] < e.pictures[1], "{:?}", e.pictures);
     }
 
     #[test]

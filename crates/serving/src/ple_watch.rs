@@ -68,14 +68,16 @@ pub(crate) fn spawn_exit_watch(
         loop {
             if flagged.is_none() {
                 if let Some(why) = failure.get() {
-                    eprintln!("dgx-engine: PLE reader failed: {why}; exiting in {} s unless the worker exits first", grace.as_secs_f64());
                     flagged = Some(Instant::now());
+                    crate::log::say_aside(format!("dgx-engine: PLE reader failed: {why}; exiting in {} s unless the worker exits first", grace.as_secs_f64()));
                 } else if Arc::strong_count(&failure) == 1 {
                     return;
                 }
             }
             if exit_due(flagged, Instant::now(), grace) {
-                eprintln!("dgx-engine: the worker did not exit {} s after the PLE reader failed; exiting with code {EXIT_PLE_FAILED}", grace.as_secs_f64());
+                crate::log::say_aside(format!("dgx-engine: the worker did not exit {} s after the PLE reader failed; exiting with code {EXIT_PLE_FAILED}", grace.as_secs_f64()));
+                // A moment for the line.
+                std::thread::sleep(POLL);
                 exit(EXIT_PLE_FAILED);
                 return;
             }

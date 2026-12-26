@@ -2,6 +2,8 @@
 //! `dgx_server::real_vocab` for the engine, the server state and the worker. A limit wider than the engine's logits or
 //! zero fails startup with one line; nothing clamps it. The checkpoint test needs the default checkpoint's tokenizer
 //! files (as tests/queue.rs does) and returns early without them; the limit tests build a tiny tokenizer.json.
+mod common;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -100,7 +102,12 @@ fn the_checkpoint_tokenizer_gives_one_value_to_the_server_state() {
     let tok = Tokenizer::from_file(&p).unwrap();
     let rv = dgx_server::real_vocab(&tok, &p).unwrap();
     assert_eq!(rv, tok.id_limit() as usize);
-    assert!(rv < DEFAULT_REAL_VOCAB, "{rv}: the checkpoint's lm_head is padded");
+    // Qwen3.8's lm_head is padded past the tokenizer. Qwen4's tokenizer names every id of it, the last ones reserved.
+    if common::qwen4(&d) {
+        assert_eq!(rv, DEFAULT_REAL_VOCAB, "{rv}: Qwen4's reserved tokens fill the lm_head");
+    } else {
+        assert!(rv < DEFAULT_REAL_VOCAB, "{rv}: the checkpoint's lm_head is padded");
+    }
     let engine = dgx_server::mock_engine(&tok, MockMode::Echo { eos_after_echo: false }, Duration::ZERO).unwrap();
     let state = dgx_server::app_state(&d, engine, "m", 4096).unwrap();
     assert_eq!(state.real_vocab, rv);

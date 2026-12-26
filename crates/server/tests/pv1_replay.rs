@@ -10,6 +10,8 @@
 //! conversation that follows renders to the recorded prompt. They need the checkpoint's
 //! tokenizer and chat template, as tests/http.rs does, and skip without them.
 
+mod common;
+
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -176,8 +178,14 @@ async fn history_with_rejected_undefined_calls_renders_them_as_parameters() {
         "{text}"
     );
     assert!(!text.contains("\"context\""), "arguments rendered as a JSON string: {text}");
-    assert_eq!(text.matches(&format!("<tool_response>\n{err}\n</tool_response>")).count(), 2, "{text}");
-    assert!(text.ends_with("<|im_start|>assistant\n<think>\n"), "{text:?}");
+    // Qwen4 gives each tool result a turn and opens the think block without a line break.
+    let (result, tail) = if common::qwen4(&ckpt().unwrap()) {
+        (format!("<|im_start|>tool\n{err}\n<|im_end|>"), "<|im_start|>assistant\n<think>")
+    } else {
+        (format!("<tool_response>\n{err}\n</tool_response>"), "<|im_start|>assistant\n<think>\n")
+    };
+    assert_eq!(text.matches(&result).count(), 2, "{text}");
+    assert!(text.ends_with(tail), "{text:?}");
 }
 
 /// Every recorded conversation of the evaluation client (pv1-conversations.jsonl:
@@ -187,6 +195,9 @@ async fn history_with_rejected_undefined_calls_renders_them_as_parameters() {
 #[test]
 fn pv1_conversations_render_to_vllms_prompt_tokens() {
     let Some(d) = ckpt() else { return eprintln!("no checkpoint; skipped") };
+    if common::qwen4(&d) {
+        return eprintln!("skipped: the recorded prompt ids are Qwen3.8's");
+    }
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../results/server/pv1-conversations.jsonl");
     let tmpl = ChatTemplate::from_file(&d.join("chat_template.jinja")).unwrap();
     let tok = Tokenizer::from_file(&d.join("tokenizer.json")).unwrap();

@@ -17,7 +17,7 @@ use dgx_gpu::{Context, Event, HostBuffer, Stream};
 
 use crate::{Error, Result};
 
-/// Bytes of the pinned ring: a pass's tokens and PLE descriptors at 16K rows
+/// Bytes of the engine's pinned ring: a pass's tokens and PLE descriptors at 16K rows
 /// are 64 KB each, page-row updates are a few bytes.
 const RING_BYTES: usize = 8 << 20;
 const ALIGN: usize = 256;
@@ -33,11 +33,21 @@ pub(crate) struct Staging {
 
 impl Staging {
     pub fn new(ctx: &Arc<Context>) -> Result<Self> {
-        Ok(Self { ctx: ctx.clone(), ring: HostBuffer::alloc_zeroed(ctx, RING_BYTES)?, pending: VecDeque::new(), spare: Vec::new(), head: 0 })
+        Self::with_bytes(ctx, RING_BYTES)
+    }
+
+    /// A ring of its own size, for uploads that would not leave room in the engine's.
+    pub fn with_bytes(ctx: &Arc<Context>, bytes: usize) -> Result<Self> {
+        Ok(Self { ctx: ctx.clone(), ring: HostBuffer::alloc_zeroed(ctx, bytes)?, pending: VecDeque::new(), spare: Vec::new(), head: 0 })
+    }
+
+    /// Whether an upload of `bytes` finds a free region now.
+    pub fn has_room(&mut self, bytes: usize) -> bool {
+        self.find(bytes).is_some()
     }
 
     /// A free region of `bytes`, at the head or wrapped to the start.
-    fn place(&mut self, bytes: usize) -> Result<usize> {
+    fn find(&mut self, bytes: usize) -> Option<usize> {
         while self.pending.front().is_some_and(|(e, _, _)| e.query().unwrap_or(true)) {
             let (e, _, _) = self.pending.pop_front().unwrap();
             self.spare.push(e);
@@ -45,14 +55,12 @@ impl Staging {
         if self.pending.is_empty() {
             self.head = 0;
         }
-        let free = |a: usize| a + bytes <= RING_BYTES && self.pending.iter().all(|&(_, s, e)| a + bytes <= s || a >= e);
-        let at = if free(self.head) {
-            self.head
-        } else if free(0) {
-            0
-        } else {
-            return Err(Error::Other(format!("staging ring full ({} uploads queued)", self.pending.len())));
-        };
+        let free = |a: usize| a + bytes <= self.ring.len() && self.pending.iter().all(|&(_, s, e)| a + bytes <= s || a >= e);
+        [self.head, 0].into_iter().find(|&a| free(a))
+    }
+
+    fn place(&mut self, bytes: usize) -> Result<usize> {
+        let at = self.find(bytes).ok_or_else(|| Error::Other(format!("staging ring full ({} uploads queued)", self.pending.len())))?;
         self.head = (at + bytes).next_multiple_of(ALIGN);
         Ok(at)
     }

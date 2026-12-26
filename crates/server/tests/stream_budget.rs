@@ -28,7 +28,7 @@ fn engine(tokens: usize, lanes: Option<usize>, delay: Duration) -> Arc<MockEngin
 }
 
 fn request(max_tokens: u32) -> GenerateRequest {
-    GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams { max_tokens, logprobs: Some(20), ..SamplingParams::default() }, grammar: None }
+    GenerateRequest { prompt: vec![1, 2, 3], params: SamplingParams { max_tokens, logprobs: Some(20), ..SamplingParams::default() }, grammar: None, pictures: Vec::new() }
 }
 
 /// The data of a chat chunk carrying one token's top-20 logprobs, as `chat_logprobs` builds it.

@@ -9,6 +9,7 @@
 
 use crate::native::{Check, Health, Level, RunRecord};
 use crate::recipe::{Origin, Resolved, revision_group};
+use crate::store::builtin_shown;
 use anyhow::{Context as _, Result};
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -21,7 +22,7 @@ pub const HIDDEN: &str = "(set, not shown)";
 /// The server's settings that hold a number, or true or false. Their values are shown.
 pub const NUMBERS: &[&str] = &[
     "port", "max_model_len", "max_body_bytes", "retry_after_s", "sse_ping_s", "stream_budget_bytes", "max_waiting", "queue_timeout_s", "vision",
-    "vision_max_image_pixels", "vision_max_media_tokens", "vision_min_pixels", "vision_max_aspect", "lanes", "snapshots", "kv_tokens", "pass_rows",
+    "vision_max_image_pixels", "vision_max_decoded_bytes", "vision_min_pixels", "vision_max_aspect", "lanes", "snapshots", "kv_tokens", "pass_rows",
     "prefill_rows_per_round", "prefill_first", "pack_admission", "admit_window_ms", "first_round_ahead", "prefill_quantum_ms", "reserve_max_new",
     "round_tokens", "default_lanes", "turn_cache", "prompt_snap", "decode_page_swap", "health_clean_rounds", "cache_insert_check",
     "nonspec_max_rows", "spec", "fixed_depth", "conf_stop", "batch_depth", "batch_conf_stop", "cum_stop", "copy_first", "lane_window",
@@ -47,7 +48,7 @@ pub const WORDS: &[(&str, &[&str])] = &[
 /// shown as one of three words ([`listens`]).
 pub const TEXTS: &[&str] = &[
     "host", "checkpoint", "model", "packed", "chat_template", "tokenizer", "api_key", "api_key_file", "copy_width", "ple_rows", "ple_sqpoll_cpus",
-    "ple_reader_cpu",
+    "ple_reader_cpu", "allowed_hosts",
 ];
 
 /// Phrases that are counted in a server's log. The lines that hold them are not copied.
@@ -183,7 +184,7 @@ pub struct Facts<'a> {
     pub version: &'a str,
     pub install: Install,
     pub recipe: &'a Resolved,
-    /// The names of the built-in recipes.
+    /// The keys of the built-in recipes.
     pub built_in: &'a [&'a str],
     /// The commands run the servers in the image.
     pub container: bool,
@@ -264,8 +265,8 @@ pub fn text(f: &Facts) -> String {
     line("\n[recipe]".into());
     let base = r.chain.iter().rev().find(|n| f.built_in.contains(&n.as_str()));
     line(match base {
-        Some(b) if *b == r.name => format!("name: {b}"),
-        Some(b) => format!("name: one of the user's own, which extends {b}"),
+        Some(b) if *b == r.name => format!("name: {}", builtin_shown(b)),
+        Some(b) => format!("name: one of the user's own, which extends {}", builtin_shown(b)),
         None => "name: one of the user's own".into(),
     });
     line(format!("model: {}", word(r.str("model", "family").unwrap_or(""), &["qwen4", "qwen38"])));
@@ -491,7 +492,7 @@ mod tests {
             "version: 1.10-3",
             "release build: no",
             "memory: 120.0 GiB in all, unknown available",
-            "name: one of the user's own, which extends qwen4",
+            "name: one of the user's own, which extends qwen4-nvfp4",
             "  lanes = (set, not shown) *",
             "  1 more that this dgxer does not know",
             "DGX_ variables in the environment: 3",

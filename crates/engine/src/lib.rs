@@ -31,12 +31,14 @@
 
 pub mod copy_index;
 pub mod ple_rows;
+pub mod media;
 mod prefill;
 pub use prefill::{PREFILL_SELECT_ROWS, PfTopk, PrefillCursor, pf_topk_check_totals, pf_topk_choice};
 mod staging;
 pub mod rope;
 pub mod weight_names;
 pub mod round_forward;
+pub mod vision;
 
 use std::sync::Arc;
 
@@ -47,6 +49,10 @@ use dgx_model::{TextConfig, config::LayerType};
 use dgx_moe::{MoeKernels, MoeScratch};
 
 pub use ple_rows::PleRows;
+mod pool;
+pub use pool::pool_bytes;
+mod working;
+pub use working::{PROCESS_BYTES, Working, working, working_bytes};
 
 pub const HID: usize = dgx_shapes::HIDDEN;
 pub const XW: usize = dgx_shapes::XW;
@@ -97,7 +103,7 @@ const GDN_STATE: usize = dgx_shapes::NV * dgx_shapes::GDN_DIM * dgx_shapes::GDN_
 const GDN_CONV: usize = 3 * dgx_shapes::GDN_QKV;
 /// Pending rows: 32 rows of GDN_QKV + 2 NV (gdn.cu PEND_W: x, a, b; 10336).
 const GDN_PEND: usize = 32 * (dgx_shapes::GDN_QKV + 2 * dgx_shapes::NV);
-const PAGE: usize = 64;
+pub const PAGE: usize = 64;
 const EPS: f32 = 1e-6;
 /// Grid x of `gdn_step` and `gdn_chunk_fwd`: one block per value head (gdn.cu: NV).
 const GDN_GRID_X: u32 = dgx_shapes::NV as u32;
@@ -163,11 +169,13 @@ pub struct Options {
     /// it, so a padded id is never sampled, listed or counted in the log-sum-exp. `VOCAB`: no padding (the default
     /// for tests and tools; the server sets it from the tokenizer at startup).
     pub real_vocab: usize,
+    /// Prompts may hold pictures ([`Engine::set_lane_media`]). Off: the text kernels and no memory for pictures.
+    pub vision: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { max_ctx: 16384, max_rows: 8, kv_fp8: true, ix_fp8: false, pdl: true, graphs: true, debug_gdn_round_rows: false, debug_qsa_row_launches: false, lanes: 1, kv_pages: None, snapshots: 0, seq_rows: dgx_kernels::QSA_ATTEND_ROWS, dense_piece: dense::MAX_ROWS, real_vocab: VOCAB }
+        Self { max_ctx: 16384, max_rows: 8, kv_fp8: true, ix_fp8: false, pdl: true, graphs: true, debug_gdn_round_rows: false, debug_qsa_row_launches: false, lanes: 1, kv_pages: None, snapshots: 0, seq_rows: dgx_kernels::QSA_ATTEND_ROWS, dense_piece: dense::MAX_ROWS, real_vocab: VOCAB, vision: false }
     }
 }
 
@@ -322,11 +330,15 @@ impl Kernels {
         gdn_gs.set_max_dynamic_shared_mem(dgx_kernels::GDN_STEP_SMEM)?;
         let (prep, score, score_smem, attend, attend_smem) = match (o.kv_fp8, o.ix_fp8) {
             (kv8, ix8) => (
-                match (kv8, ix8) {
-                    (true, true) => names::QSA_PREP_KV8_IX8,
-                    (true, false) => names::QSA_PREP_KV8_IX16,
-                    (false, true) => names::QSA_PREP_KV16_IX8,
-                    (false, false) => names::QSA_PREP_KV16_IX16,
+                match (kv8, ix8, o.vision) {
+                    (true, true, false) => names::QSA_PREP_KV8_IX8,
+                    (true, false, false) => names::QSA_PREP_KV8_IX16,
+                    (false, true, false) => names::QSA_PREP_KV16_IX8,
+                    (false, false, false) => names::QSA_PREP_KV16_IX16,
+                    (true, true, true) => names::QSA_PREP_MM_KV8_IX8,
+                    (true, false, true) => names::QSA_PREP_MM_KV8_IX16,
+                    (false, true, true) => names::QSA_PREP_MM_KV16_IX8,
+                    (false, false, true) => names::QSA_PREP_MM_KV16_IX16,
                 },
                 if ix8 { names::QSA_SELECT_SCORE_IX8 } else { names::QSA_SELECT_SCORE_IX16 },
                 if ix8 { dgx_kernels::QSA_SELECT_SCORE_IX8_SMEM } else { dgx_kernels::QSA_SELECT_SCORE_IX16_SMEM },
@@ -514,7 +526,7 @@ struct State {
     /// The MTP layer's attention state (when the checkpoint has one), BF16 KV and
     /// indexer keys indexed by the same physical pages as the target's, so the
     /// prefix cache shares them with the target's: kv [pages][2][64][512],
-    /// ck [pages][16][128], ring [lanes][16][128]; snapshots of the ring [snap][16][128].
+    /// ck [pages][16][128], ring [lanes][RING / 128][128]; snapshots of the ring have the same shape.
     mtp: bool,
     mtp_kv: DeviceBuffer<u16>,
     mtp_ck: DeviceBuffer<u16>,
@@ -523,7 +535,7 @@ struct State {
 }
 
 /// Elements of one lane's slot in the per-lane buffers.
-const RING: usize = 16 * 128;
+const RING: usize = dgx_kernels::QSA_RING_ROWS * 128;
 const HIST: usize = 9 * XW;
 
 /// Prefix-cache snapshot spacing: a prefill pass can snapshot a lane's state
@@ -596,6 +608,7 @@ pub struct Engine {
     st: State,
     host: HostIn,
     cos_sin: DeviceBuffer<u16>,
+    media: Option<media::MediaState>,
     pub ple: PleRows,
     ple_scale: f32,
     /// Tokens in the sequence so far.
@@ -778,7 +791,9 @@ impl Engine {
             fold_seq: DeviceBuffer::<i32>::alloc(&ctx, 4)?,
         };
         let mut cos_sin = DeviceBuffer::<u16>::alloc(&ctx, (opts.max_ctx + 16) * 64)?;
-        cos_sin.copy_from_host(&rope::cos_sin_table(opts.max_ctx + 16, cfg.rope_parameters.rope_theta))?;
+        let table = rope::cos_sin_table(opts.max_ctx + 16, cfg.rope_parameters.rope_theta);
+        cos_sin.copy_from_host(&table)?;
+        let media = if opts.vision { Some(media::MediaState::new(&ctx, module.function(names::FWD_EMBED_MEDIA)?, table, lanes, opts.max_ctx)?) } else { None };
         let moe = MoeScratch::new(&ctx, r)?;
         let qsa_branch = Stream::new(&ctx)?;
         Ok(Self {
@@ -800,6 +815,7 @@ impl Engine {
             st,
             host,
             cos_sin,
+            media,
             ple,
             ple_scale,
             pos: 0,
@@ -1796,11 +1812,14 @@ impl Engine {
         let (selp, nsp, tkp) = (self.b.sel.device_ptr(), self.b.n_sel.device_ptr(), self.b.topk_scratch.device_ptr());
         let (partp, core) = (self.b.part.device_ptr(), self.b.core.device_ptr());
         unsafe {
-            self.stream.launch(
-                &self.k.qsa_prep,
-                &self.cfg((f.n_seq + r as u32, 1, 1), 256, 0),
-                &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring],
-            )?;
+            let cfg = self.cfg((f.n_seq + r as u32, 1, 1), 256, 0);
+            match self.rope_entries() {
+                None => self.stream.launch(&self.k.qsa_prep, &cfg, &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring])?,
+                Some(e) => {
+                    let e = e + (f.lane * 16) as u64;
+                    self.stream.launch(&self.k.qsa_prep, &cfg, &mut args![proj, stride, seqs, ns, tbl, tw, cs, qn, kn, iqn, ikn, ks, vs, qo, iqo, kv, ck, ring, e])?
+                }
+            }
             self.stream.launch(
                 &self.k.qsa_score,
                 &self.cfg((48, 1, 1), 256, self.k.score_smem),

@@ -214,6 +214,11 @@ fn full_plan_matches_the_spec_budget() {
         gb(Region::Embed),
         p.read_bytes() as f64 / 1e9
     );
-    assert!((gb(Region::Experts) - 67.95).abs() < 0.05);
-    assert!((gb(Region::Embed) - 1.27).abs() < 0.01);
+    // From the shapes alone: NVFP4 is 4 bits a value and one byte for 16 values; the embedding is BF16.
+    let c = &cfg.text_config;
+    let experts = c.num_hidden_layers * c.num_experts * 3 * c.hidden_size * c.moe_intermediate_size * 9 / 16;
+    let embed = c.vocab_size * c.hidden_size * 2;
+    println!("from the config: experts {:.2} GB, embed {:.2} GB", experts as f64 / 1e9, embed as f64 / 1e9);
+    assert!((gb(Region::Experts) - experts as f64 / 1e9).abs() < 0.05);
+    assert!((gb(Region::Embed) - embed as f64 / 1e9).abs() < 0.01);
 }

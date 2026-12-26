@@ -31,13 +31,19 @@ pub fn engine_from_dgxw_with_round_bound(dir: &std::path::Path, path: &std::path
     engine_from_dgxw_bounded(dir, path, opts, (max_round_tokens, true))
 }
 
+/// Refuses a checkpoint whose config or tensors differ from the compiled shapes.
+pub fn check_model(dir: &std::path::Path) -> Result<(CheckpointIndex, ModelConfig)> {
+    let index = CheckpointIndex::open(dir)?;
+    let cfg = ModelConfig::from_file(&dir.join("config.json"))?;
+    index.check_engine_shapes(&cfg.text_config).context("checkpoint shapes")?;
+    Ok((index, cfg))
+}
+
 fn engine_from_dgxw_bounded(dir: &std::path::Path, path: &std::path::Path, opts: Options, round: (usize, bool)) -> Result<Engine> {
     let dir = dir.to_path_buf();
     let rev = dir.file_name().unwrap().to_string_lossy().into_owned();
-    let index = CheckpointIndex::open(&dir)?;
-    let cfg = ModelConfig::from_file(&dir.join("config.json"))?;
-    // Refuse a checkpoint whose config or tensors differ from the compiled shapes, before reading weights
-    index.check_engine_shapes(&cfg.text_config).context("checkpoint shapes")?;
+    // Before the weights are read.
+    let (index, cfg) = check_model(&dir)?;
     // The prefill MoE's activation scales, read before any CUDA call so a naming or convention problem fails fast.
     let mut scales =
         (0..cfg.text_config.layer_types.len()).map(|l| dgx_moe::input_scales(&index, l)).collect::<dgx_moe::Result<Vec<_>>>()?;

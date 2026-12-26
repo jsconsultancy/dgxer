@@ -17,12 +17,19 @@ use std::time::{Duration, Instant};
 
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-/// Setup reads the real memory size and the real servers. On a machine where it would stop there, these cases say so and
-/// test nothing.
-fn machine_fits() -> bool {
+/// Setup reads the real memory size. On a machine where it would stop there, a case says so and tests nothing.
+fn big_machine() -> bool {
     let kib: u64 = std::fs::read_to_string("/proc/meminfo").unwrap_or_default().lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse().ok()).unwrap_or(0);
     if kib < 100 << 20 {
         eprintln!("SKIPPED: this machine has less than 100 GiB of memory");
+        return false;
+    }
+    true
+}
+
+/// A case that would start a server also needs a machine without one: setup reads the real processes.
+fn machine_fits() -> bool {
+    if !big_machine() {
         return false;
     }
     if !native::running_servers().is_empty() {
@@ -58,7 +65,8 @@ impl Install {
         put(&v.join("KIND"), "container\n");
         put(&v.join("IMAGE"), &format!("registry.example/dgxer@sha256:{}\n", "1".repeat(64)));
         std::fs::create_dir_all(v.join("qwen4/bin")).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_dgxer"), v.join("qwen4/bin/dgxer")).unwrap();
+        // Copied by another process: a write handle that a parallel test's child inherits would make the file busy.
+        assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_dgxer")).arg(v.join("qwen4/bin/dgxer")).status().unwrap().success());
         std::os::unix::fs::symlink(std::fs::canonicalize(REPO).unwrap(), v.join("src")).unwrap();
 
         // The checkpoint of the recipe qwen4, at the sizes of its manifest.
@@ -609,4 +617,39 @@ fn without_a_terminal_it_says_how_to_go_on_and_writes_nothing() {
     assert!(s.contains("Dry run: nothing was changed.") && !s.contains('\x1b'), "{s}");
     assert!(!i.state().exists());
     i.untouched(&s);
+}
+
+/// A server without an API key answers only to host names that it knows. Where other machines can reach such a server,
+/// and the setting names no host, the summary says in one line what that means and how to add one. Nothing starts here,
+/// so a running server changes nothing.
+#[test]
+fn the_summary_says_how_to_add_a_host_name_to_an_open_server_without_a_key() {
+    if !big_machine() {
+        return;
+    }
+    let i = Install::new("hosts");
+    let file = i.dir.join("home/.config/dgxer/recipes/ready.toml");
+    // [serve] is the recipe's last table.
+    let ready = std::fs::read_to_string(&file).unwrap();
+    let summary = |serve: &str| {
+        put(&file, &format!("{ready}{serve}"));
+        let o = i.command(&["--yes", "--recipe", "ready", "--no-start", "--dry-run"], &[]).stdin(Stdio::null()).output().unwrap();
+        let s = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(o.status.success() && s.contains("This will happen"), "{s}");
+        s
+    };
+    let open = "host = \"0.0.0.0\"\napi_key_file = \"\"\n";
+    for more in ["", "allowed_hosts = \"\"\n"] {
+        let s = summary(&format!("{open}{more}"));
+        let named: Vec<&str> = s.lines().filter(|l| l.contains("allowed_hosts")).collect();
+        assert!(named.len() == 1 && named[0].contains("no key: unknown host names get 403"), "{more:?}: {s}");
+        assert!(named[0].contains("allowed_hosts = \"NAME,...\"") && named[0].chars().count() < 80, "{more:?}: {s}");
+    }
+    // With a name already set, with a key file, with a key in the settings, or for this machine only: not a word about it.
+    let with_a_name = format!("{open}allowed_hosts = \"spark.example,models.example\"\n");
+    let with_a_key = format!("{open}api_key = \"k\"\n");
+    for serve in [with_a_name.as_str(), &with_a_key, "", "host = \"0.0.0.0\"\n", "api_key_file = \"\"\n"] {
+        let s = summary(serve);
+        assert!(!s.contains("allowed_hosts"), "{serve:?}: {s}");
+    }
 }

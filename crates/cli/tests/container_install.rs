@@ -10,6 +10,13 @@ use std::process::{Command, Output};
 const D10: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const D11: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+/// A stand-in's answers to `nvidia-smi`: a GB10, and no program on it.
+const GPU: &str = r#"case "$1" in
+  --query-gpu=name,compute_cap,driver_version,memory.total) echo 'NVIDIA GB10, 12.1, 580.178.04, [N/A]' ;;
+  --query-gpu=*) echo 'NVIDIA GB10, 12.1, 580.178.04, [N/A], [N/A], [N/A]' ;;
+  '') echo 'CUDA Version: 13.0 ' ;;
+esac"#;
+
 fn image(d: &str) -> String {
     format!("ghcr.io/salient-data/dgxer@sha256:{d}")
 }
@@ -62,13 +69,16 @@ esac
 case "$1" in
   stop) sed -i 's/^true /false /' $F/state; exit 0 ;;
   rm) rm -f $F/state; exit 0 ;;
-  run) case "$last" in --settings-json) cat $F/settings.json; exit 0 ;; --print-config) echo 'port = 8000 # default'; exit 0 ;; esac ;;
+  run) [[ $2 != -d ]] || {{ echo "true sha256:aa qwen4 1" > $F/state; printf 'c%.0s' {{1..64}}; exit 0; }}
+    case "$last" in --settings-json) cat $F/settings.json; exit 0 ;; --print-config) echo 'port = 8000 # default'; exit 0 ;; esac ;;
 esac
 echo "fake docker: unexpected: $*" >&2; exit 9"#
             ),
         );
         std::fs::write(d.join("fake/images"), format!("{}\n", image(D10))).unwrap();
         sh(&d.join("bin/curl"), &format!("echo \"curl $*\" >> {log}\n[[ -s {fake}/install.sh ]] || {{ echo 'curl: (22) 404' >&2; exit 22; }}\ncat {fake}/install.sh"));
+        // The GPU's answers are the tests' own, so the programs that run on this machine's GPU change nothing.
+        sh(&d.join("bin/nvidia-smi"), &format!("echo \"nvidia-smi $*\" >> {log}\n{GPU}"));
         // A container install asks for no git on the host: any call fails the test.
         sh(&d.join("bin/git"), &format!("echo \"git $*\" >> {log}; exit 9"));
         f
@@ -87,6 +97,9 @@ echo "fake docker: unexpected: $*" >&2; exit 9"#
         sh(&v.join("src/tools/prepare-weights.sh"), &format!("echo \"prepare-weights $PWD $*\" >> {}", self.d.join("log").display()));
         sh(&v.join("src/install.sh"), &format!("echo \"installed-installer $*\" >> {}", self.d.join("log").display()));
         assert!(Command::new("cp").arg("-r").arg(repo().join("recipes")).arg(v.join("src/recipes")).status().unwrap().success());
+        if dir == "v1.10-container" {
+            old_names(&v.join("src/recipes"));
+        }
         // Copied by another process: a write handle that a parallel test's child inherits would make the file busy.
         assert!(Command::new("cp").arg(env!("CARGO_BIN_EXE_dgxer")).arg(v.join("qwen4/bin/dgxer")).status().unwrap().success());
     }
@@ -144,6 +157,20 @@ echo "fake docker: unexpected: $*" >&2; exit 9"#
 impl Drop for Fake {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.d);
+    }
+}
+
+/// Gives this tree's recipes in `dir` the file names and the names in them that a release before v1.11 has.
+fn old_names(dir: &Path) {
+    for (name, text) in dgx_cli::store::BUILTIN {
+        let mut t = text.to_string();
+        for (old, new) in dgx_cli::store::RENAMED {
+            for key in ["name", "extends"] {
+                t = t.replace(&format!("\n{key} = \"{new}\"\n"), &format!("\n{key} = \"{old}\"\n"));
+            }
+        }
+        std::fs::remove_file(dir.join(format!("{name}.toml"))).unwrap();
+        std::fs::write(dir.join(format!("{}.toml", dgx_cli::store::builtin_key(name))), t).unwrap();
     }
 }
 
@@ -222,6 +249,8 @@ fn doctor_and_status_look_at_the_image() {
     for absent in ["serve binary", "packer", "cargo", "nvcc", "python3", "numpy", "source tree"] {
         assert!(!out.contains(absent), "{absent}: {out}");
     }
+    // The doctor asked the test's stand-in which programs run on the GPU, not this machine's driver.
+    assert!(f.log().contains("nvidia-smi --query-compute-apps="), "{}", f.log());
     let (_, out, _) = f.dgxer(&["status", "--recipe", "qwen4"]);
     assert!(out.contains(&format!("image {}", image(D10))) && !out.contains("dgxer build"), "{out}");
     std::fs::write(f.d.join("fake/down"), "").unwrap();
@@ -313,8 +342,43 @@ fn update_restarts_the_container_servers_it_stopped() {
     assert!(!ok && err.contains("pass --restart"), "{err}");
     let (ok, out, err) = f.dgxer(&["update", "--restart"]);
     assert!(ok, "{out}{err}");
-    assert!(out.contains("stopped qwen4 for the update") && out.contains("qwen4: started with --image, so it runs that image again"), "{out}");
+    assert!(out.contains("stopped qwen4-nvfp4 for the update") && out.contains("qwen4-nvfp4: started with --image, so it runs that image again"), "{out}");
     let log = f.log();
     let at = |s: &str| log.find(s).unwrap_or_else(|| panic!("no {s}: {log}"));
     assert!(at("docker stop") < at("published-installer") && at("published-installer") < at("new-dgxer start --recipe qwen4 --image dgxer:mine --detach"), "{log}");
+}
+
+/// A release before v1.11 finds a server by the old name: after a rollback its `dgxer stop` reads these files. So a start
+/// under the new name writes its record, lock files and settings file under the old one.
+#[test]
+fn a_start_under_the_new_name_writes_files_with_the_old_one() {
+    let f = Fake::new("oldfiles");
+    let w = f.d.join("w");
+    std::fs::create_dir_all(&w).unwrap();
+    let rev = "00b1f612ea8c24739c2fc38d010d92ce54349e22";
+    let env = format!("MODEL_HOST={0}/hub\nMODEL_REV={rev}\nPACKED={0}/w/p.dgxw\nTOKENIZER={0}/w/tokenizer.json\nCHAT_TEMPLATE={0}/w/t.jinja\n", f.d.display());
+    std::fs::write(w.join("weights.env"), env).unwrap();
+    for n in ["p.dgxw", "tokenizer.json", "t.jinja"] {
+        std::fs::write(w.join(n), "").unwrap();
+    }
+    let out = format!("prepare.out={}", w.display());
+    // No server answers here, so the start gives up after a second and leaves the container and its record.
+    let (ok, _, err) = f.dgxer(&["start", "--recipe", "qwen4-nvfp4", "--detach", "--wait", "1", "--set", &out, "--set", "api_key_file=unset"]);
+    assert!(!ok && err.contains("it still runs (dgxer stop --recipe qwen4-nvfp4)"), "{err}");
+    assert_eq!(names_in(&f.d.join("state/dgxer/run")), ["qwen4.json", "qwen4.start-lock"]);
+    for name in ["qwen4", "qwen4-nvfp4"] {
+        let (ok, _, err) = f.dgxer(&["start", "--recipe", name, "--detach", "--wait", "1", "--set", &out, "--set", "api_key_file=unset"]);
+        assert!(!ok && err.contains("recipe qwen4-nvfp4 already runs ("), "{name}: {err}");
+    }
+    assert_eq!(names_in(&w), ["p.dgxw", "qwen4.lock.toml", "qwen4.serve.toml", "t.jinja", "tokenizer.json", "weights.env"]);
+    let rec: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f.d.join("state/dgxer/run/qwen4.json")).unwrap()).unwrap();
+    assert_eq!((rec["recipe"].as_str(), rec["args"][2].as_str()), (Some("qwen4"), Some("qwen4")), "{rec}");
+    assert_eq!(rec["config"].as_str(), w.join("qwen4.serve.toml").to_str());
+    assert!(std::fs::read_to_string(w.join("qwen4.lock.toml")).unwrap().contains("\nrecipe = \"qwen4\"\n"));
+}
+
+fn names_in(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
 }

@@ -10,15 +10,18 @@ use common::*;
 use dgx_gpu::{Context, DeviceBuffer, LaunchConfig, Module, Stream, args};
 use dgx_kernels::names;
 
-const NQ: usize = 24;
-const NKV: usize = 2;
-const HD: usize = 256;
+const NQ: usize = dgx_shapes::NQ;
+const NKV: usize = dgx_shapes::NKV;
+const HD: usize = dgx_shapes::HEAD_DIM;
 const IH: usize = 4;
 const ID: usize = 128;
-const PROJ_W: usize = 13952;
+/// One row of the projections: q and its gate, k, v, the indexer's queries and its key. 13952 for Qwen3.8, 9856 for Qwen4.
+const PROJ_W: usize = NQ * 2 * HD + 2 * NKV * HD + IH * ID + ID;
 const PAGE: usize = 64;
 const CK_PER_PAGE: usize = 16;
-const RING: usize = 16;
+const RING: usize = dgx_kernels::QSA_RING_ROWS;
+/// Slots of the reference's ring: position p in slot p % 16.
+const REF_RING: usize = 16;
 const TOPK: usize = 512;
 const NSPLIT: usize = 24;
 
@@ -165,14 +168,14 @@ fn load() -> (PrepFixture, Vec<CtxCase>) {
     let (pos_lo, pos_hi) = (r.u32() as usize, r.u32() as usize);
     let table = r.u16s((pos_hi - pos_lo) * 64);
     let rows = r.u16s(n_rows * PROJ_W);
-    let ring = (0..n_seq).map(|_| r.u16s(RING * ID)).collect();
+    let ring = (0..n_seq).map(|_| r.u16s(REF_RING * ID)).collect();
     let q_out = r.f32s(n_rows * NQ * HD);
     let iq_out = r.f32s(n_rows * IH * ID);
     let n_kv = r.u32() as usize;
     let kv = (0..n_kv).map(|_| ((r.u32() as usize, r.u32() as usize, r.u32() as usize), r.f32s(2 * HD))).collect();
     let n_ck = r.u32() as usize;
     let ck = (0..n_ck).map(|_| ((r.u32() as usize, r.u32() as usize), r.f32s(ID))).collect();
-    let new_ring = (0..n_seq).map(|_| r.u16s(RING * ID)).collect();
+    let new_ring = (0..n_seq).map(|_| r.u16s(REF_RING * ID)).collect();
     let prep = PrepFixture { weights, k_scale, v_scale, seqs, pos_lo, table, rows, ring, q_out, iq_out, kv, ck, new_ring };
 
     let n_cases = r.u32() as usize;
@@ -217,8 +220,12 @@ fn run_prep(fx: &PrepFixture, kv_fmt: Fmt, ix_fmt: Fmt) {
     let mut cos_sin = vec![0u16; (fx.pos_lo + fx.table.len() / 64) * 64];
     cos_sin[fx.pos_lo * 64..].copy_from_slice(&fx.table);
     let mut ring = vec![0u16; RING * ID];
-    for r in &fx.ring {
-        ring.extend_from_slice(r);
+    for (r, &(_, _, p0)) in fx.ring.iter().zip(&fx.seqs) {
+        let at = ring.len();
+        ring.resize(at + RING * ID, 0);
+        for p in p0.saturating_sub(REF_RING)..p0 {
+            ring[at + p % RING * ID..][..ID].copy_from_slice(&r[p % REF_RING * ID..][..ID]);
+        }
     }
 
     let proj_d = upload(&ctx, &fx.rows);
@@ -294,7 +301,10 @@ fn run_prep(fx: &PrepFixture, kv_fmt: Fmt, ix_fmt: Fmt) {
 
     let ring_h = ring_d.to_vec().unwrap();
     for s in 0..n_seq {
-        assert_eq!(&ring_h[(s + 1) * RING * ID..(s + 2) * RING * ID], &fx.new_ring[s][..], "{tag}: ring of seq {s}");
+        let end = fx.seqs[s].2 + fx.seqs[s].1;
+        for p in end.saturating_sub(REF_RING)..end {
+            assert_eq!(&ring_h[((s + 1) * RING + p % RING) * ID..][..ID], &fx.new_ring[s][p % REF_RING * ID..][..ID], "{tag}: seq {s}: the key of position {p}");
+        }
     }
 }
 
@@ -307,6 +317,135 @@ fn qsa_prep_matches_reference() {
             run_prep(&fx, kv, ix);
         }
     }
+}
+
+/// All that one prepare launch writes: q, indexer q, KV, compressed keys, ring.
+type Prepared = (Vec<u16>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u16>);
+
+/// Runs a prepare kernel over the fixture's rows with the rotary table `cos_sin`; `entries` (one per sequence) picks the
+/// `qsa_prep_mm_*` kernel.
+fn prepare(fx: &PrepFixture, kv_fmt: Fmt, ix_fmt: Fmt, cos_sin: &[u16], entries: Option<&dyn Fn(&Arc<Context>) -> (Vec<[i32; 4]>, Vec<DeviceBuffer<u16>>)>) -> Prepared {
+    let (ctx, module) = setup();
+    let stream = Stream::new(&ctx).unwrap();
+    let (n_seq, n_rows, tw) = (fx.seqs.len(), fx.rows.len() / PROJ_W, 80usize);
+    let pages = n_seq * tw + 1;
+    let table: Vec<i32> = (0..n_seq).flat_map(|s| (0..tw).map(move |lp| phys(lp, s, n_seq, pages) as i32)).collect();
+    let seqs: Vec<[i32; 4]> = fx.seqs.iter().enumerate().map(|(s, &(a, n, p))| [a as i32, n as i32, p as i32, s as i32]).collect();
+    // Raw keys of the positions before each sequence's first row: any fixed values do.
+    let ring: Vec<u16> = (0..n_seq * RING * ID).map(|i| synth_bf16(S_IQ, 9, i as u32)).collect();
+    let (proj_d, seqs_d, table_d, cs_d, ring_d) = (upload(&ctx, &fx.rows), upload(&ctx, &i4(&seqs)), upload(&ctx, &table), upload(&ctx, cos_sin), upload(&ctx, &ring));
+    let w: Vec<DeviceBuffer<u16>> = fx.weights.iter().map(|w| upload(&ctx, w)).collect();
+    let q_out = zeros::<u16>(&ctx, n_rows * NQ * HD);
+    let iq_out = zeros::<u8>(&ctx, n_rows * IH * ID * ix_fmt.bytes());
+    let kv = zeros::<u8>(&ctx, pages * NKV * PAGE * 2 * HD * kv_fmt.bytes());
+    let ck = zeros::<u8>(&ctx, pages * CK_PER_PAGE * ID * ix_fmt.bytes());
+    let (pp, stride, sp, ns, tp, twi, csp) =
+        (proj_d.device_ptr(), PROJ_W as i32, seqs_d.device_ptr(), n_seq as i32, table_d.device_ptr(), tw as i32, cs_d.device_ptr());
+    let (w0, w1, w2, w3) = (w[0].device_ptr(), w[1].device_ptr(), w[2].device_ptr(), w[3].device_ptr());
+    let (ks, vs) = (fx.k_scale, fx.v_scale);
+    let (qo, iqo, kvp, ckp, rp) = (q_out.device_ptr(), iq_out.device_ptr(), kv.device_ptr(), ck.device_ptr(), ring_d.device_ptr());
+    let grid = ((n_seq + n_rows) as u32, 1, 1);
+    let name = |mm: bool| match (kv_fmt, ix_fmt, mm) {
+        (Fmt::Fp8, Fmt::Fp8, false) => names::QSA_PREP_KV8_IX8,
+        (Fmt::Fp8, Fmt::Bf16, false) => names::QSA_PREP_KV8_IX16,
+        (Fmt::Bf16, Fmt::Fp8, false) => names::QSA_PREP_KV16_IX8,
+        (Fmt::Bf16, Fmt::Bf16, false) => names::QSA_PREP_KV16_IX16,
+        (Fmt::Fp8, Fmt::Fp8, true) => names::QSA_PREP_MM_KV8_IX8,
+        (Fmt::Fp8, Fmt::Bf16, true) => names::QSA_PREP_MM_KV8_IX16,
+        (Fmt::Bf16, Fmt::Fp8, true) => names::QSA_PREP_MM_KV16_IX8,
+        (Fmt::Bf16, Fmt::Bf16, true) => names::QSA_PREP_MM_KV16_IX16,
+    };
+    match entries {
+        None => launch(&stream, &module, name(false), grid, 256, 0, &mut args![pp, stride, sp, ns, tp, twi, csp, w0, w1, w2, w3, ks, vs, qo, iqo, kvp, ckp, rp]),
+        Some(make) => {
+            let (e, _rows) = make(&ctx);
+            let e_d = upload(&ctx, &i4(&e));
+            let ep = e_d.device_ptr();
+            launch(&stream, &module, name(true), grid, 256, 0, &mut args![pp, stride, sp, ns, tp, twi, csp, w0, w1, w2, w3, ks, vs, qo, iqo, kvp, ckp, rp, ep]);
+            stream.synchronize().unwrap();
+        }
+    }
+    stream.synchronize().unwrap();
+    (q_out.to_vec().unwrap(), iq_out.to_vec().unwrap(), kv.to_vec().unwrap(), ck.to_vec().unwrap(), ring_d.to_vec().unwrap())
+}
+
+/// The `qsa_prep_mm_*` kernels against the text kernels, bit for bit. With entries of zeros they are the same. With ready
+/// rows up to a slot and a delta after it, they equal the text kernel over a table that has those rows in those places.
+/// The border falls inside a sequence's rows, once on the first slot of a group of four and once inside a group.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn qsa_prep_mm_matches_the_text_kernel_over_a_rearranged_table() {
+    let (fx, _) = load();
+    let n_pos = fx.pos_lo + fx.table.len() / 64;
+    // A table with every row different, also below the fixture's first position.
+    let table: Vec<u16> = (0..n_pos * 64).map(|i| synth_bf16(S_Q, 77, i as u32)).collect();
+    for (kv, ix) in [(Fmt::Fp8, Fmt::Fp8), (Fmt::Fp8, Fmt::Bf16), (Fmt::Bf16, Fmt::Fp8), (Fmt::Bf16, Fmt::Bf16)] {
+        let text = prepare(&fx, kv, ix, &table, None);
+        let zero = |_: &Arc<Context>| (vec![[0i32; 4]; fx.seqs.len()], vec![]);
+        assert!(prepare(&fx, kv, ix, &table, Some(&zero)) == text, "{kv:?} KV, {ix:?} indexer: entries of zeros");
+        for (s, &(_, n, pos0)) in fx.seqs.iter().enumerate() {
+            for end in [(pos0 + n / 2).next_multiple_of(4), (pos0 + n / 2) / 4 * 4 + 2] {
+                let (end, delta) = (end.max(1), (end / 3).max(1));
+                // Slot p < end: the row of position p on a table of other values. Slot p >= end: the row of p - delta.
+                let ready: Vec<u16> = (0..end * 64).map(|i| synth_bf16(S_GATE, 78, i as u32)).collect();
+                let mut moved = table.clone();
+                moved[..end * 64].copy_from_slice(&ready);
+                moved[end * 64..].copy_from_slice(&table[(end - delta) * 64..(n_pos - delta) * 64]);
+                let make = |ctx: &Arc<Context>| {
+                    let rows = upload(ctx, &ready);
+                    let a = rows.device_ptr();
+                    let mut e = vec![[0i32; 4]; fx.seqs.len()];
+                    e[s] = [a as u32 as i32, (a >> 32) as u32 as i32, end as i32, delta as i32];
+                    (e, vec![rows])
+                };
+                let got = prepare(&fx, kv, ix, &table, Some(&make));
+                let want = prepare(&fx, kv, ix, &moved, None);
+                // Sequence s has the moved rows, every other sequence the plain ones.
+                let mut differs = false;
+                for (t, &(a, m, _)) in fx.seqs.iter().enumerate() {
+                    let (q, w) = (&got.0[a * NQ * HD..(a + m) * NQ * HD], if t == s { &want.0 } else { &text.0 });
+                    assert!(q == &w[a * NQ * HD..(a + m) * NQ * HD], "{kv:?} KV, {ix:?} indexer: sequence {t}'s q, picture in {s} up to {end}");
+                    let b = IH * ID * ix.bytes();
+                    let w = if t == s { &want.1 } else { &text.1 };
+                    assert!(got.1[a * b..(a + m) * b] == w[a * b..(a + m) * b], "{kv:?} KV, {ix:?} indexer: sequence {t}'s indexer q, picture in {s} up to {end}");
+                    differs |= t == s && got.1[a * b..(a + m) * b] != text.1[a * b..(a + m) * b];
+                }
+                assert!(differs, "the picture changes nothing: the case checks nothing");
+                // The caches are paged by sequence: page p belongs to sequence (pages - 1 - p) % n_seq.
+                let (n_seq, pages) = (fx.seqs.len(), fx.seqs.len() * 80 + 1);
+                let (kb, cb) = (NKV * PAGE * 2 * HD * kv.bytes(), CK_PER_PAGE * ID * ix.bytes());
+                for p in 0..pages {
+                    let from = if (pages - 1 - p) % n_seq == s { &want } else { &text };
+                    assert!(got.2[p * kb..(p + 1) * kb] == from.2[p * kb..(p + 1) * kb], "{kv:?} KV, {ix:?} indexer: KV page {p}, picture in {s} up to {end}");
+                    assert!(got.3[p * cb..(p + 1) * cb] == from.3[p * cb..(p + 1) * cb], "{kv:?} KV, {ix:?} indexer: keys of page {p}, picture in {s} up to {end}");
+                }
+                assert!(got.4 == text.4, "the ring holds raw keys, which have no position");
+            }
+        }
+    }
+}
+
+/// `fwd_embed_media` writes its rows into all four streams and nothing else.
+#[test]
+#[ignore = "launches CUDA: run under the GPU lock"]
+fn embed_media_overwrites_only_its_rows() {
+    let (ctx, module) = setup();
+    let stream = Stream::new(&ctx).unwrap();
+    let (hid, hc) = (dgx_shapes::HIDDEN, dgx_shapes::HC);
+    let (rows, first, n) = (7usize, 2usize, 3usize);
+    let src: Vec<u16> = (0..n * hid).map(|i| synth_bf16(S_KV, 1, i as u32)).collect();
+    let before: Vec<u16> = (0..rows * hid * hc).map(|i| synth_bf16(S_KV, 2, i as u32)).collect();
+    let (src_d, x_d) = (upload(&ctx, &src), upload(&ctx, &before));
+    let (sp, xp, ldx) = (src_d.device_ptr(), x_d.device_ptr() + (first * hid * hc * 2) as u64, (hid * hc) as i32);
+    launch(&stream, &module, names::FWD_EMBED_MEDIA, (n as u32, hc as u32, 1), (hid / 8) as u32, 0, &mut args![sp, xp, ldx]);
+    stream.synchronize().unwrap();
+    let mut want = before;
+    for r in 0..n {
+        for h in 0..hc {
+            want[((first + r) * hc + h) * hid..][..hid].copy_from_slice(&src[r * hid..][..hid]);
+        }
+    }
+    assert!(x_d.to_vec().unwrap() == want);
 }
 
 // --- selection and attention ------------------------------------------------------------

@@ -9,10 +9,11 @@ use common::*;
 use dgx_gpu::{Context, DeviceBuffer, Function, LaunchConfig, Stream, args};
 use dgx_kernels::names;
 
-const NV: usize = 48;
-const D: usize = 128;
-const QKV: usize = 10240;
-const PROJ_W: usize = 16480;
+const NV: usize = dgx_shapes::NV;
+const D: usize = dgx_shapes::GDN_DIM;
+const QKV: usize = dgx_shapes::GDN_QKV;
+/// One row of the projections: q, k and v, then z, a and b. 16480 for Qwen3.8.
+const PROJ_W: usize = QKV + NV * D + 2 * NV;
 const OUT_W: usize = NV * D;
 const STATE: usize = NV * D * D;
 const PEND_ROWS: usize = 32;

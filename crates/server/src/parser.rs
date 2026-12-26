@@ -25,7 +25,11 @@
 //!    call wrapper, function name, call body, gap after a call) and changes
 //!    mode on active tags and on the four marker token ids (`<think>`,
 //!    `</think>`, `<tool_call>`, `</tool_call>`). Every other special token
-//!    id is dropped.
+//!    id is dropped. Function tags are text in two places: inside a parameter
+//!    value that is still open, and, outside `<tool_call>`, when the name is
+//!    not the name of an offered tool, or when the tag does not start a line
+//!    of the answer or stands in a ``` block. The private `BodyReader` says
+//!    where a parameter value ends.
 //!
 //! The streaming form ([`StreamParser`]) releases reasoning at once and answer
 //! text up to its last non-whitespace character; tool calls are released only
@@ -54,7 +58,8 @@ use crate::tokenizer::{Detokenizer, Tokenizer};
 pub struct ParseOptions {
     /// Start in thinking mode: text is reasoning until `</think>`.
     pub thinking: bool,
-    /// The request's function-tool list; used only to type arguments.
+    /// The request's function-tool list. It types the arguments, and it says which names can open a call outside
+    /// `<tool_call>`; an empty list allows every name there, at any place in the answer.
     pub tools: Vec<Value>,
     /// Consume call markup but report no tool calls; all answer text is content.
     pub suppress_tool_calls: bool,
@@ -68,6 +73,19 @@ pub struct ParseOptions {
 pub struct ParsedCall {
     pub name: String,
     pub arguments: String,
+    /// The call's `</function>` was not read: the output ended inside the call, or another call began in it.
+    pub cut: bool,
+}
+
+impl ParsedCall {
+    /// The arguments as a reply carries them. Those of a cut call are open JSON, without the closing brace, so that the
+    /// arguments themselves say that the call is not complete.
+    pub fn sent_arguments(&self) -> &str {
+        if !self.cut {
+            return &self.arguments;
+        }
+        self.arguments.trim_end().strip_suffix('}').unwrap_or("{")
+    }
 }
 
 /// The complete parse of a generation.
@@ -213,6 +231,16 @@ impl Qwen3Grammar {
         self.marker_ids[Marker::CallOpen as usize] == id
     }
 
+    /// A token whose text is the spelling of a marker or of a special token such as the end token, not text of the reply.
+    /// With `no_tools` the call markers are text like any other ([`Stops::no_tools`](crate::api)).
+    pub fn is_marker(&self, id: u32, no_tools: bool) -> bool {
+        match self.classify(id) {
+            Some(IdInput::Marker(Marker::CallOpen | Marker::CallClose)) => !no_tools,
+            Some(_) => true,
+            None => false,
+        }
+    }
+
     /// `None` for an ordinary token, whose decoded text is the input.
     fn classify(&self, id: u32) -> Option<IdInput> {
         if let Some(i) = self.marker_ids.iter().position(|&m| m == id) {
@@ -286,6 +314,8 @@ enum Mode {
     Answer,
     /// After `<tool_call>`, before `<function=`: discarded.
     Wrapper,
+    /// After a `<function=` outside `<tool_call>`, while its name can still become the name of an offered tool.
+    BareName,
     /// After `<function=`, before its `>`: the call's name text.
     Name,
     /// After the name's `>`: the call's body text.
@@ -299,6 +329,41 @@ enum Mode {
 struct CallRecord {
     name: String,
     body: String,
+    /// The reading of `body` so far, for [`value_is_open`](Self::value_is_open).
+    reader: BodyReader,
+    /// Its `</function>` was read.
+    closed: bool,
+}
+
+impl CallRecord {
+    /// True when the body ends inside a parameter value, by the rules of [`BodyReader`]; `tools` are the offered tools.
+    /// Every byte is read about once, however often this is asked. Ask only where a tag starts: a tag's `<` cannot
+    /// continue an unfinished parameter tag before it.
+    fn value_is_open(&mut self, tools: &[Value]) -> bool {
+        let known = tool_properties(tools, pyjson::py_strip(&self.name)).map(|(_, properties)| properties);
+        match self.reader.advance(&self.body, known, false) {
+            Tail::Outside => false,
+            Tail::Open => true,
+            // The last `</parameter>` can close the value or a parameter that the value quotes. If it closed the value,
+            // `take_unread_close` finds the end of the call later.
+            Tail::Closed => self.reader.open.is_some_and(|value| value.quoted > 0),
+        }
+    }
+
+    /// The body ends with a `</function>` that was taken for text of an open value, and the input ends there or a call
+    /// marker follows: it was the end of the call. Cuts it off and returns true.
+    fn take_unread_close(&mut self, tools: &[Value]) -> bool {
+        let kept = pyjson::py_strip_end(&self.body).strip_suffix(Tag::FunctionClose.text()).map(str::len);
+        match kept {
+            Some(len) if self.value_is_open(tools) => {
+                self.body.truncate(len);
+                // The call is over: `read_parameter_body` reads the body again from its start.
+                self.reader = BodyReader::default();
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Incremental parser for one generation.
@@ -317,8 +382,19 @@ pub struct StreamParser {
     trailing: String,
     /// A call has opened (with or without a kept record).
     call_opened: bool,
-    /// Calls in order; always empty when calls are suppressed.
+    /// Calls in order; read, but not reported, when calls are suppressed.
     records: Vec<CallRecord>,
+    /// The names of the offered tools.
+    tool_names: Vec<String>,
+    /// Between `<tool_call>` and `</tool_call>`.
+    wrapped: bool,
+    /// In [`Mode::BareName`]: the text after `<function=`, and the mode before it.
+    bare: String,
+    bare_from: Mode,
+    /// The answer's lines before this byte are read for [`bare_call_can_start`](Self::bare_call_can_start), and whether
+    /// they leave a ``` block open.
+    lines_read: usize,
+    in_block: bool,
     /// Bytes of `lead` already released as content.
     released: usize,
     finished: bool,
@@ -327,6 +403,7 @@ pub struct StreamParser {
 impl StreamParser {
     pub fn new(opt: ParseOptions) -> Self {
         let mode = if opt.thinking { Mode::Thinking } else { Mode::Answer };
+        let tool_names = opt.tools.iter().filter_map(|t| t.get("function")?.get("name")?.as_str()).map(str::to_string).collect();
         StreamParser {
             opt,
             mode,
@@ -337,6 +414,12 @@ impl StreamParser {
             trailing: String::new(),
             call_opened: false,
             records: Vec::new(),
+            tool_names,
+            wrapped: false,
+            bare: String::new(),
+            bare_from: Mode::Answer,
+            lines_read: 0,
+            in_block: false,
             released: 0,
             finished: false,
         }
@@ -351,7 +434,7 @@ impl StreamParser {
     /// True while a tool call is open: after `<tool_call>` or `<function=`, before `</function>`. After
     /// [`finish`](Self::finish) it says whether the output ended inside a call, so that its last call is cut short.
     pub fn in_call(&self) -> bool {
-        matches!(self.mode, Mode::Wrapper | Mode::Name | Mode::Body)
+        matches!(self.mode, Mode::Wrapper | Mode::BareName | Mode::Name | Mode::Body)
     }
 
     /// Adds one generated token. `text` is the detokenizer's output for it;
@@ -390,7 +473,7 @@ impl StreamParser {
             .records
             .iter()
             .zip(&names)
-            .filter_map(|(r, name)| build_call(name, &r.body, &self.opt.tools))
+            .filter_map(|(r, name)| build_call(name, &r.body, !r.closed, &self.opt.tools))
             .collect();
         if calls.is_empty() {
             Parsed { reasoning, content: non_empty(answer), tool_calls: None }
@@ -411,6 +494,8 @@ impl StreamParser {
             // The name's `>` never came, so the name may be cut short, and a cut name can be another tool's full name.
             self.records.pop();
         }
+        // In `BareName` the text is the start of a tool's name, so it is a call cut short too, and is dropped.
+        self.end_at_unread_close();
         self.finished = true;
         let r = self.result();
         let full = r.content.unwrap_or_default();
@@ -464,6 +549,13 @@ impl StreamParser {
                     self.trailing.push_str(text);
                 }
             }
+            Mode::BareName => {
+                self.bare.push_str(text);
+                let name = pyjson::py_strip(&self.bare);
+                if !self.tool_names.iter().any(|t| t == name || t.starts_with(pyjson::py_strip_start(&self.bare))) {
+                    self.bare_is_text();
+                }
+            }
             Mode::Name => {
                 if let Some(r) = self.records.last_mut() {
                     r.name.push_str(text);
@@ -479,33 +571,115 @@ impl StreamParser {
     }
 
     fn open_call(&mut self, next: Mode) {
-        self.call_opened = true;
-        if !self.opt.suppress_tool_calls {
-            self.records.push(CallRecord::default());
+        if !self.call_opened && !self.opt.suppress_tool_calls {
+            // The answer goes on in `trailing`.
+            (self.lines_read, self.in_block) = (0, false);
         }
+        self.call_opened = true;
+        self.records.push(CallRecord::default());
         self.mode = next;
+    }
+
+    /// The `<function=` outside `<tool_call>` names no offered tool: it and the text after it are text of the mode before.
+    fn bare_is_text(&mut self) {
+        let text = format!("{}{}", Tag::FunctionOpen.text(), std::mem::take(&mut self.bare));
+        self.mode = self.bare_from;
+        self.route(&text);
+    }
+
+    /// A `<function=` at the end of the answer so far can open a call: only blanks stand before it on its line, and no
+    /// ``` block is open. An answer that quotes the markup, for example from a file or a web page, then makes no call.
+    /// Every line is read once, however often this is asked.
+    fn bare_call_can_start(&mut self) -> bool {
+        let answer = if self.opt.suppress_tool_calls || !self.call_opened { &self.lead } else { &self.trailing };
+        while let Some(n) = answer[self.lines_read..].find('\n') {
+            // A block opens with ``` and its language, and ends with a line of ``` alone. ```text``` in one line is neither.
+            if let Some(rest) = answer[self.lines_read..self.lines_read + n].trim().strip_prefix("```") {
+                let rest = rest.trim_start_matches('`');
+                self.in_block = if self.in_block { !rest.is_empty() } else { !rest.contains('`') };
+            }
+            self.lines_read += n + 1;
+        }
+        !self.in_block && answer[self.lines_read..].chars().all(|c| c == ' ' || c == '\t')
+    }
+
+    /// The current position is inside a parameter value of an open call.
+    fn value_is_open(&mut self) -> bool {
+        let tools = &self.opt.tools;
+        self.mode == Mode::Body && self.records.last_mut().is_some_and(|r| r.value_is_open(tools))
+    }
+
+    /// Ends the open call when its text ends with a `</function>` that stands in an open value.
+    fn end_at_unread_close(&mut self) {
+        let tools = &self.opt.tools;
+        if self.mode == Mode::Body && self.records.last_mut().is_some_and(|r| r.take_unread_close(tools)) {
+            self.close_call();
+        }
+    }
+
+    /// The open call's `</function>` was read.
+    fn close_call(&mut self) {
+        if let Some(r) = self.records.last_mut() {
+            r.closed = true;
+        }
+        self.mode = Mode::Gap;
     }
 
     fn on_marker(&mut self, m: Marker) {
         use Mode::*;
+        if self.mode == BareName {
+            self.bare_is_text();
+        }
+        if self.opt.no_tools && matches!(m, Marker::CallOpen | Marker::CallClose) {
+            return self.route(m.text());
+        }
+        // A call marker right after a `</function>` that was taken for text of an open value: the call ended there.
+        if matches!(m, Marker::CallOpen | Marker::CallClose) {
+            self.end_at_unread_close();
+        }
         match (m, self.mode) {
-            (Marker::CallOpen | Marker::CallClose, _) if self.opt.no_tools => self.route(m.text()),
             (Marker::ThinkOpen, Thinking) => {}
             (Marker::ThinkClose, Thinking) => self.mode = Answer,
             (Marker::ThinkClose, Answer) => {}
-            (Marker::CallOpen, Thinking | Answer | Name | Gap) => self.open_call(Wrapper),
-            (Marker::CallClose, Wrapper | Name | Gap) => self.mode = Answer,
+            (Marker::CallOpen, Thinking | Answer | Name | Gap) => {
+                self.wrapped = true;
+                self.open_call(Wrapper);
+            }
+            (Marker::CallClose, Wrapper | Name | Gap) => {
+                self.wrapped = false;
+                self.mode = Answer;
+            }
             _ => self.route(m.text()),
         }
     }
 
     fn on_tag(&mut self, tag: Tag) {
         use Mode::*;
+        if self.mode == BareName {
+            if tag == Tag::NameEnd && self.tool_names.iter().any(|t| t == pyjson::py_strip(&self.bare)) {
+                self.open_call(Body);
+                if let Some(r) = self.records.last_mut() {
+                    r.name = std::mem::take(&mut self.bare);
+                }
+                return;
+            }
+            self.bare_is_text();
+        }
         match (tag, self.mode) {
             (Tag::FunctionOpen, Wrapper) => self.mode = Name,
             (Tag::FunctionOpen, Answer) if self.opt.no_tools => self.route(tag.text()),
+            // A function tag inside a parameter value, for example in source code that the call writes, is part of it.
+            (Tag::FunctionOpen | Tag::FunctionClose, Body) if self.value_is_open() => self.route(tag.text()),
+            // Outside `<tool_call>` the markup is a call only at the start of a line and with the name of an offered tool;
+            // an answer can quote it.
+            (Tag::FunctionOpen, Answer) if !self.tool_names.is_empty() && !self.bare_call_can_start() => self.route(tag.text()),
+            (Tag::FunctionOpen, Answer | Body | Gap) if !self.wrapped && !self.tool_names.is_empty() => {
+                self.bare_from = self.mode;
+                self.bare.clear();
+                self.mode = BareName;
+            }
             (Tag::FunctionOpen, Answer | Name | Body | Gap) => self.open_call(Name),
-            (Tag::FunctionClose, Name | Body) => self.mode = Gap,
+            (Tag::FunctionClose, Name | Body) => self.close_call(),
             (Tag::NameEnd, Name) => self.mode = Body,
             _ => self.route(tag.text()),
         }
@@ -600,7 +774,7 @@ fn final_name(r: &CallRecord) -> &str {
 }
 
 /// Turns one record into a call, or `None` when it yields no name.
-fn build_call(final_name: &str, body: &str, tools: &[Value]) -> Option<ParsedCall> {
+fn build_call(final_name: &str, body: &str, cut: bool, tools: &[Value]) -> Option<ParsedCall> {
     let mut name = pyjson::py_strip(final_name).to_string();
     let body_trimmed = pyjson::py_strip(body);
     let arguments = if name.is_empty() && !body_trimmed.is_empty() {
@@ -622,7 +796,7 @@ fn build_call(final_name: &str, body: &str, tools: &[Value]) -> Option<ParsedCal
             None => Py::Dict(members.into_iter().filter(|(k, _)| k != "name").collect()).dumps(),
         }
     } else if !body_trimmed.is_empty() {
-        read_parameter_body(body)
+        read_parameter_body(body, tool_properties(tools, &name).map(|(_, properties)| properties))
     } else {
         "{}".to_string()
     };
@@ -630,7 +804,7 @@ fn build_call(final_name: &str, body: &str, tools: &[Value]) -> Option<ParsedCal
         return None;
     }
     let arguments = assign_schema_kinds(&arguments, &name, tools);
-    Some(ParsedCall { name, arguments })
+    Some(ParsedCall { name, arguments, cut })
 }
 
 // ------------------------------------------------------------------ parameter bodies
@@ -646,53 +820,187 @@ fn build_call(final_name: &str, body: &str, tools: &[Value]) -> Option<ParsedCal
 // `>`; it may be empty and may hold `<` or newlines.
 
 /// Reads the parameters of a call body into a JSON object whose values are
-/// all strings, written in Python `json.dumps` style.
+/// all strings, written in Python `json.dumps` style. `known` are the
+/// properties of the tool's schema, when it has any.
 ///
-/// Reading goes from left to right with a cursor that starts at 0:
-///
-/// 1. The next parameter is the leftmost open tag at or after the cursor.
-///    An open tag is an open prefix with some `>` after it, so when the
-///    leftmost open prefix has no `>` after it, no open tag remains.
-/// 2. Its value starts right after the tag's `>` and ends at the nearer
-///    terminator: the first close tag or open prefix at or after the value
-///    start. The two shapes never start at the same position.
-/// 3. The cursor moves to the close tag's end, or to the open prefix's start
-///    so that the prefix can begin the next parameter.
-/// 4. The first open tag with no terminator after it ends the reading; its
-///    value is lost.
-///
-/// One leading and then one trailing `\n` are removed from each value. A
-/// repeated name keeps its first position and takes the later value. With no
-/// parameters the result is `{}`.
-fn read_parameter_body(raw: &str) -> String {
+/// [`BodyReader`] says where a value ends. A value with no such end stops at
+/// its last close tag; without a close tag it is lost. One leading and then one
+/// trailing `\n` are removed from each value. A repeated name keeps its first
+/// value. With no parameters the result is `{}`.
+fn read_parameter_body(raw: &str, known: Option<&Map<String, Value>>) -> String {
+    let mut reader = BodyReader::default();
+    let tail = reader.advance(raw, known, true);
+    if let Some(value) = reader.open {
+        let end = if tail == Tail::Closed { Some(reader.at) } else { value.last_close };
+        reader.read.extend(end.map(|end| (value.name, (value.start, end))));
+    }
     let mut members: Vec<(String, Py)> = Vec::new();
-    let mut cursor = 0;
-    while let Some((_, prefix_end)) = next_open_prefix(raw, cursor) {
-        let name_start = skip_white_space(raw, prefix_end);
-        let Some(name_len) = raw[name_start..].find('>') else {
-            break;
-        };
-        let name = &raw[name_start..name_start + name_len];
-        let value_start = name_start + name_len + 1;
-        let Some(end) = next_terminator(raw, value_start) else {
-            break;
-        };
-        let value = Py::Str(drop_one_newline_each_end(&raw[value_start..end.value_end]).to_string());
-        match members.iter_mut().find(|(k, _)| k == name) {
-            Some((_, slot)) => *slot = value,
-            None => members.push((name.to_string(), value)),
+    for ((name_start, name_end), (start, end)) in reader.read {
+        let name = &raw[name_start..name_end];
+        if !members.iter().any(|(k, _)| k == name) {
+            members.push((name.to_string(), Py::Str(drop_one_newline_each_end(&raw[start..end]).to_string())));
         }
-        cursor = end.resume;
     }
     Py::Dict(members).dumps()
 }
 
-/// Where a parameter value stops, and where reading continues after it.
-struct ValueEnd {
-    /// Byte offset of the terminator's `<`; the value ends just before it.
-    value_end: usize,
-    /// Byte offset at which the search for the next open tag starts.
-    resume: usize,
+/// A byte range of the body, as (start, end).
+type Span = (usize, usize);
+
+/// A parameter whose value has not ended yet.
+#[derive(Clone, Copy)]
+struct OpenValue {
+    name: Span,
+    /// Where the value starts.
+    start: usize,
+    /// Open tags in the value that were taken for text and that no close tag in the value has answered.
+    quoted: usize,
+    /// The last close tag that was taken for text.
+    last_close: Option<usize>,
+}
+
+/// Where the text that a [`BodyReader`] has seen ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tail {
+    /// Outside a parameter value.
+    Outside,
+    /// In a parameter value.
+    Open,
+    /// Right after a close tag, with nothing but white space after it. The reader's `at` is the tag's start.
+    Closed,
+}
+
+/// Finds the parameters of a call body from left to right. The body can grow between two calls of
+/// [`advance`](Self::advance).
+///
+/// A value can hold text that looks like a parameter tag, for example when the call writes a file about this markup.
+/// So a tag in a value counts by what follows it:
+///
+/// 1. A close tag ends the value when, after white space, the body ends, an open tag follows, or a second close tag
+///    follows. Before any other text it is part of the value.
+/// 2. While the value holds an open tag that was taken for text, a close tag answers that one. Then it ends the value
+///    only at the end of the body or before an open tag that rule 3 accepts.
+/// 3. An open tag in the value, where the model left out the close tag, starts the next parameter only at the start of
+///    a line, with a name that the tool's schema has and that this call has not used, and only when its own close tag is
+///    the last thing in the body or stands before an open tag.
+#[derive(Default)]
+struct BodyReader {
+    /// Everything before this byte is decided.
+    at: usize,
+    open: Option<OpenValue>,
+    /// The complete parameters: name and value.
+    read: Vec<(Span, Span)>,
+    /// The close tag that [`close_from`](Self::close_from) found last.
+    close_ahead: Option<usize>,
+    /// No close tag lies between the last search's start and this byte.
+    looked: usize,
+}
+
+impl BodyReader {
+    /// Reads on to the end of `raw`, or to a tag that only later text can decide. With `last`, no more text comes.
+    fn advance(&mut self, raw: &str, known: Option<&Map<String, Value>>, last: bool) -> Tail {
+        loop {
+            let Some(mut value) = self.open else {
+                let Some((start, prefix_end)) = next_open_prefix(raw, self.at) else {
+                    self.at = raw.len();
+                    return Tail::Outside;
+                };
+                let name_start = skip_white_space(raw, prefix_end);
+                let Some(name_len) = raw[name_start..].find('>') else {
+                    self.at = start;
+                    return Tail::Outside;
+                };
+                let name = (name_start, name_start + name_len);
+                self.at = name.1 + 1;
+                self.open = Some(OpenValue { name, start: self.at, quoted: 0, last_close: None });
+                continue;
+            };
+            let Some(at) = raw[self.at..].find('<').map(|i| self.at + i) else {
+                self.at = raw.len();
+                return Tail::Open;
+            };
+            let (ends, resume) = if let Some(close_end) = close_tag_end(raw, at) {
+                let next = skip_white_space(raw, close_end);
+                if next == raw.len() {
+                    self.at = at;
+                    return Tail::Closed;
+                }
+                let ends = if value.quoted == 0 {
+                    open_prefix_end(raw, next).is_some() || close_tag_end(raw, next).is_some()
+                } else {
+                    match self.starts_next(raw, next, value, known, last) {
+                        Some(yes) => yes,
+                        None => {
+                            self.at = at;
+                            return Tail::Open;
+                        }
+                    }
+                };
+                if !ends {
+                    value.quoted = value.quoted.saturating_sub(1);
+                    value.last_close = Some(at);
+                }
+                (ends, close_end)
+            } else if let Some(prefix_end) = open_prefix_end(raw, at) {
+                let starts = if raw[..at].ends_with('\n') { self.starts_next(raw, at, value, known, last) } else { Some(false) };
+                let Some(ends) = starts else {
+                    self.at = at;
+                    return Tail::Open;
+                };
+                if !ends && tag_name(raw, prefix_end).is_some() {
+                    value.quoted += 1;
+                }
+                (ends, if ends { at } else { prefix_end })
+            } else {
+                (false, at + 1)
+            };
+            self.at = resume;
+            if ends {
+                self.read.push((value.name, (value.start, at)));
+                self.open = None;
+            } else {
+                self.open = Some(value);
+            }
+        }
+    }
+
+    /// Rule 3 for the text at byte `at`, inside `value`, without its condition on the line. `None`: more text decides.
+    fn starts_next(&mut self, raw: &str, at: usize, value: OpenValue, known: Option<&Map<String, Value>>, last: bool) -> Option<bool> {
+        let Some((from, to)) = open_prefix_end(raw, at).and_then(|end| tag_name(raw, end)) else {
+            return Some(false);
+        };
+        let name = &raw[from..to];
+        let is_name = |span: Span| &raw[span.0..span.1] == name;
+        if known.is_some_and(|k| !k.contains_key(name)) || is_name(value.name) || self.read.iter().any(|&(n, _)| is_name(n)) {
+            return Some(false);
+        }
+        match self.close_from(raw, to + 1).and_then(|close| close_tag_end(raw, close)) {
+            Some(close_end) => match skip_white_space(raw, close_end) {
+                next if next < raw.len() => Some(open_prefix_end(raw, next).is_some()),
+                _ => last.then_some(true),
+            },
+            None => last.then_some(true),
+        }
+    }
+
+    /// The first close tag at or after byte `from`, which never moves back from one call to the next.
+    fn close_from(&mut self, raw: &str, from: usize) -> Option<usize> {
+        if self.close_ahead.is_none_or(|close| close < from) {
+            let start = from.max(self.looked);
+            self.close_ahead = raw[start..].match_indices('<').map(|(i, _)| start + i).find(|&i| close_tag_end(raw, i).is_some());
+            if self.close_ahead.is_none() {
+                self.looked = raw.len();
+            }
+        }
+        self.close_ahead
+    }
+}
+
+/// The name in an open tag whose prefix ends at byte `prefix_end`, when the tag is complete on its line.
+fn tag_name(raw: &str, prefix_end: usize) -> Option<Span> {
+    let start = skip_white_space(raw, prefix_end);
+    let end = start + raw[start..].find(['>', '<', '\n'])?;
+    raw[end..].starts_with('>').then_some((start, end))
 }
 
 /// The first open prefix starting at or after byte `from`, as
@@ -702,19 +1010,6 @@ fn next_open_prefix(raw: &str, from: usize) -> Option<(usize, usize)> {
         .match_indices('<')
         .map(|(i, _)| from + i)
         .find_map(|at| open_prefix_end(raw, at).map(|end| (at, end)))
-}
-
-/// The first close tag or open prefix starting at or after byte `from`.
-fn next_terminator(raw: &str, from: usize) -> Option<ValueEnd> {
-    raw[from..].match_indices('<').map(|(i, _)| from + i).find_map(|at| {
-        if let Some(close_end) = close_tag_end(raw, at) {
-            Some(ValueEnd { value_end: at, resume: close_end })
-        } else if open_prefix_end(raw, at).is_some() {
-            Some(ValueEnd { value_end: at, resume: at })
-        } else {
-            None
-        }
-    })
 }
 
 /// When an open prefix starts at byte `at`, the offset just after its `=`.
@@ -773,8 +1068,8 @@ const OTHER: u8 = 1 << 7;
 /// An empty `tools` list has no governing entry.
 fn assign_schema_kinds(args_json: &str, name: &str, tools: &[Value]) -> String {
     let governing = (!name.is_empty()).then(|| tool_properties(tools, name)).flatten();
-    let rewritten = governing.and_then(|properties| match pyjson::loads(args_json) {
-        Some(Py::Dict(mut members)) => coerce_members(&mut members, properties).then(|| Py::Dict(members).dumps()),
+    let rewritten = governing.and_then(|(root, properties)| match pyjson::loads(args_json) {
+        Some(Py::Dict(mut members)) => coerce_members(&mut members, properties, root).then(|| Py::Dict(members).dumps()),
         _ => None,
     });
     rewritten.unwrap_or_else(|| args_json.to_string())
@@ -782,16 +1077,17 @@ fn assign_schema_kinds(args_json: &str, name: &str, tools: &[Value]) -> String {
 
 /// Coerces, in place, each member whose schema in `properties` is an object.
 /// Visits every member, and returns whether any of them changed.
-fn coerce_members(members: &mut [(String, Py)], properties: &Map<String, Value>) -> bool {
+fn coerce_members(members: &mut [(String, Py)], properties: &Map<String, Value>, root: &Value) -> bool {
     members.iter_mut().fold(false, |changed, (key, value)| match properties.get(key.as_str()) {
-        Some(schema @ Value::Object(_)) => coerce(value, schema) | changed,
+        Some(schema @ Value::Object(_)) => coerce(value, schema, root) | changed,
         _ => changed,
     })
 }
 
-/// `function.parameters.properties` of the first function entry named
-/// `name`, when that is a non-empty object.
-fn tool_properties<'a>(tools: &'a [Value], name: &str) -> Option<&'a Map<String, Value>> {
+/// `function.parameters` of the first function entry named `name`, the root
+/// of its references, and the `properties` there, when they are a non-empty
+/// object.
+fn tool_properties<'a>(tools: &'a [Value], name: &str) -> Option<(&'a Value, &'a Map<String, Value>)> {
     let entry = tools.iter().find(|t| {
         let is_function = match t.get("type") {
             Some(Value::String(kind)) => kind == "function",
@@ -799,17 +1095,41 @@ fn tool_properties<'a>(tools: &'a [Value], name: &str) -> Option<&'a Map<String,
         };
         is_function && t.get("function").is_some_and(|f| f.get("name").and_then(Value::as_str) == Some(name))
     })?;
-    match entry.get("function")?.get("parameters")?.get("properties")? {
-        Value::Object(props) if !props.is_empty() => Some(props),
+    let root = entry.get("function")?.get("parameters")?;
+    match follow(root, root).get("properties")? {
+        Value::Object(props) if !props.is_empty() => Some((root, props)),
         _ => None,
     }
 }
 
-/// Coerces `value` in place against an object `schema`. Returns whether it
-/// changed.
-fn coerce(value: &mut Py, schema: &Value) -> bool {
+/// The most references that are followed for one value, so that references
+/// that lead back to themselves end.
+const MAX_REFERENCES: usize = 64;
+
+/// The schema that a local reference of `schema` names: `#` or `#/a/b` in the
+/// tool's `parameters`. `None` without a reference, and for one that leads
+/// outside or to nothing.
+fn referenced<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a Value> {
+    root.pointer(schema.get("$ref")?.as_str()?.strip_prefix('#')?)
+}
+
+/// `schema`, or the end of its chain of local references.
+fn follow<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    let mut at = schema;
+    for _ in 0..MAX_REFERENCES {
+        match referenced(at, root) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    at
+}
+
+/// Coerces `value` in place against an object `schema` of the tool whose
+/// `parameters` are `root`. Returns whether it changed.
+fn coerce(value: &mut Py, schema: &Value, root: &Value) -> bool {
     match value {
-        Py::Str(text) => match read_as(text, allowed_kinds(schema)) {
+        Py::Str(text) => match read_as(text, allowed_kinds(schema, root)) {
             Some(typed) => {
                 *value = typed;
                 true
@@ -817,30 +1137,30 @@ fn coerce(value: &mut Py, schema: &Value) -> bool {
             None => false,
         },
         Py::Dict(members) => {
-            let Some(Value::Object(props)) = schema.get("properties") else {
+            let Some(Value::Object(props)) = follow(schema, root).get("properties") else {
                 return false;
             };
             let mut changed = false;
             for (key, member) in members.iter_mut() {
                 if let Some(sub @ Value::Object(_)) = props.get(key.as_str()) {
-                    changed |= coerce(member, sub);
+                    changed |= coerce(member, sub, root);
                 }
             }
             changed
         }
         Py::List(elems) => {
-            let Some(items @ Value::Object(_)) = schema.get("items") else {
+            let Some(items @ Value::Object(_)) = follow(schema, root).get("items") else {
                 return false;
             };
             let mut changed = false;
             for elem in elems.iter_mut() {
-                changed |= coerce(elem, items);
+                changed |= coerce(elem, items, root);
             }
             changed
         }
         Py::Null | Py::Bool(_) | Py::Int(_) | Py::Float(_) => {
             let text = value.dumps();
-            let typed = read_as(&text, allowed_kinds(schema)).unwrap_or(Py::Str(text));
+            let typed = read_as(&text, allowed_kinds(schema, root)).unwrap_or(Py::Str(text));
             if same_scalar(value, &typed) {
                 false
             } else {
@@ -863,10 +1183,16 @@ fn same_scalar(a: &Py, b: &Py) -> bool {
     }
 }
 
-/// The kinds a property schema allows, from `type`, `enum` and the
-/// `anyOf`/`oneOf`/`allOf` combinators. Never empty: a schema that names no
-/// kind allows strings.
-fn allowed_kinds(schema: &Value) -> u8 {
+/// The kinds a property schema allows, from `type`, `enum`, the
+/// `anyOf`/`oneOf`/`allOf` combinators and the schemas that local references
+/// (`$ref`) name in `root`. Never empty: a schema that names no kind allows
+/// strings.
+fn allowed_kinds(schema: &Value, root: &Value) -> u8 {
+    kinds_within(schema, root, &mut { MAX_REFERENCES })
+}
+
+/// [`allowed_kinds`] with at most `references` more references to follow.
+fn kinds_within(schema: &Value, root: &Value, references: &mut usize) -> u8 {
     let Value::Object(s) = schema else {
         return STRING;
     };
@@ -896,8 +1222,14 @@ fn allowed_kinds(schema: &Value) -> u8 {
     for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(Value::Array(subs)) = s.get(key) {
             for sub in subs {
-                kinds |= allowed_kinds(sub);
+                kinds |= kinds_within(sub, root, references);
             }
+        }
+    }
+    if *references > 0 {
+        if let Some(target) = referenced(schema, root) {
+            *references -= 1;
+            kinds |= kinds_within(target, root, references);
         }
     }
     if kinds == 0 { STRING } else { kinds }
@@ -1077,7 +1409,13 @@ mod tests {
     }
 
     fn calls(list: &[(&str, &str)]) -> Vec<ParsedCall> {
-        list.iter().map(|(n, a)| ParsedCall { name: n.to_string(), arguments: a.to_string() }).collect()
+        list.iter().map(|(n, a)| ParsedCall { name: n.to_string(), arguments: a.to_string(), cut: false }).collect()
+    }
+
+    /// The calls without the word on whether they are cut, which the specification's vectors do not have.
+    fn unmarked(mut list: Vec<ParsedCall>) -> Vec<ParsedCall> {
+        list.iter_mut().for_each(|c| c.cut = false);
+        list
     }
 
     fn apply(sp: &mut StreamParser, g: &Qwen3Grammar, step: Step) -> Delta {
@@ -1094,12 +1432,15 @@ mod tests {
     #[test]
     fn stream_vectors() {
         let g = grammar();
+        let mut cut = Vec::new();
         for v in STREAM_VECTORS {
             let opt = ParseOptions { thinking: v.thinking, tools: v.tools.list(), suppress_tool_calls: v.suppress, ..Default::default() };
             let mut sp = StreamParser::new(opt);
             let (mut reasoning, mut content, mut released_calls) = (String::new(), String::new(), Vec::new());
             for (n, (step, want)) in v.steps.iter().enumerate() {
-                let d = apply(&mut sp, &g, *step);
+                let mut d = apply(&mut sp, &g, *step);
+                cut.extend(d.tool_calls.iter().filter(|c| c.cut).map(|c| (v.id, c.name.clone())));
+                d.tool_calls = unmarked(d.tool_calls);
                 if let Some(w) = want {
                     let expected = Delta {
                         reasoning: w.reasoning.map(str::to_string),
@@ -1117,7 +1458,8 @@ mod tests {
                 content: v.content.map(str::to_string),
                 tool_calls: v.calls.map(calls),
             };
-            let r = sp.result();
+            let mut r = sp.result();
+            r.tool_calls = r.tool_calls.map(unmarked);
             assert_eq!(r, expected, "{} result", v.id);
             assert_eq!(non_empty(reasoning), r.reasoning, "{} reassembled reasoning", v.id);
             assert_eq!(released_calls, r.tool_calls.clone().unwrap_or_default(), "{} reassembled calls", v.id);
@@ -1128,6 +1470,9 @@ mod tests {
                 assert_eq!(content, full, "{} reassembled content", v.id);
             }
         }
+        // The calls whose `</function>` never comes.
+        let cut: Vec<(&str, &str)> = cut.iter().map(|(id, name)| (*id, name.as_str())).collect();
+        assert_eq!(cut, [("C11", "a"), ("C12", "f"), ("C13", "f"), ("C28", "a"), ("C29", "f"), ("C30", "f")]);
     }
 
     // Group T of the parser specification, section 8.
@@ -1147,7 +1492,7 @@ mod tests {
     #[test]
     fn converter_vectors() {
         for &(id, raw, want) in CONVERTER_VECTORS {
-            assert_eq!(read_parameter_body(raw), want, "{id}");
+            assert_eq!(read_parameter_body(raw, None), want, "{id}");
         }
     }
 
@@ -1277,6 +1622,256 @@ mod tests {
         assert!(!sp.in_call());
     }
 
+    /// Feeds `text` whole and character by character, with and without the wrapper's marker ids, and wants one result.
+    fn parsed(tools: Vec<Value>, wrapped: bool, text: &str) -> Parsed {
+        let g = grammar();
+        let run = |pieces: Vec<&str>| {
+            let mut sp = StreamParser::new(ParseOptions { tools: tools.clone(), ..Default::default() });
+            let (mut content, mut released) = (String::new(), Vec::new());
+            let mut take = |d: Delta| {
+                content.push_str(d.content.as_deref().unwrap_or(""));
+                released.extend(d.tool_calls);
+            };
+            if wrapped {
+                take(sp.push_token(&g, id_of("<tool_call>"), ""));
+            }
+            for p in pieces {
+                take(sp.push_token(&g, 0, p));
+            }
+            if wrapped {
+                take(sp.push_token(&g, id_of("</tool_call>"), ""));
+            }
+            take(sp.finish(&g, ""));
+            let r = sp.result();
+            assert_eq!(released, r.tool_calls.clone().unwrap_or_default(), "{text:?}: released calls");
+            assert_eq!(pyjson::py_strip(&content), pyjson::py_strip(r.content.as_deref().unwrap_or("")), "{text:?}: released text");
+            r
+        };
+        let whole = run(vec![text]);
+        assert_eq!(run(text.split_inclusive(|_: char| true).collect()), whole, "{text:?}: one character at a time");
+        whole
+    }
+
+    fn save_tool() -> Vec<Value> {
+        vec![function_tool("save", json!({"path": {"type": "string"}, "text": {"type": "string"}}))]
+    }
+
+    /// Function tags in a parameter value, for example in source code that the call writes, are part of the value.
+    #[test]
+    fn function_tags_inside_a_value_are_text() {
+        for value in [
+            "x = '</function>' + y",
+            "see <function=foo> here",
+            "<function=save>",
+            "</function>",
+            "a\n</function>\nb\n</function>\nc",
+            "<function=foo>\n</function>\n<function=foo>\n</function>",
+        ] {
+            let text = format!("<function=save>\n<parameter=path>\na.txt\n</parameter>\n<parameter=text>\n{value}\n</parameter>\n</function>");
+            let want = json!({"path": "a.txt", "text": value});
+            for wrapped in [false, true] {
+                let calls = parsed(save_tool(), wrapped, &text).tool_calls.unwrap_or_default();
+                assert_eq!(calls.len(), 1, "{value:?} wrapped {wrapped}: {calls:?}");
+                assert_eq!(calls[0].name, "save");
+                assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).expect("JSON"), want, "wrapped {wrapped}");
+            }
+        }
+    }
+
+    /// Parameter tags in a parameter value, for example in a file about this markup, are part of the value, wherever the
+    /// parameter stands in the call.
+    #[test]
+    fn parameter_tags_inside_a_value_are_text() {
+        for value in [
+            "A value ends with </parameter> in this format.",
+            "one\n</parameter>\ntwo",
+            "Docs:\n<parameter=path>\n/x\n</parameter>\nEnd",
+            "Docs:\n<parameter=path>\n/x\n</parameter>",
+            "in one line: <parameter=path>/x</parameter> here",
+            "<parameter=other>\n1\n</parameter>\n<parameter=third>\n2\n</parameter>\nEnd",
+            "write <parameter=NAME> before the value",
+            "<parameter= and <parameter=\n",
+            "Docs:\n<function=save>\n<parameter=path>\n/x\n</parameter>\n</function>\nEnd",
+            "Docs:\n<function=save>\n<parameter=path>\n/x\n</parameter>\n</function>",
+        ] {
+            let want = json!({"path": "a.txt", "text": value});
+            let path = "<parameter=path>\na.txt\n</parameter>\n";
+            let text = format!("<parameter=text>\n{value}\n</parameter>\n");
+            for (order, body) in [("path first", format!("{path}{text}")), ("text first", format!("{text}{path}"))] {
+                for wrapped in [false, true] {
+                    let calls = parsed(save_tool(), wrapped, &format!("<function=save>\n{body}</function>")).tool_calls.unwrap_or_default();
+                    assert_eq!(calls.len(), 1, "{value:?}, {order}, wrapped {wrapped}: {calls:?}");
+                    let got = serde_json::from_str::<Value>(&calls[0].arguments).expect("JSON");
+                    assert_eq!(got, want, "{order}, wrapped {wrapped}");
+                }
+            }
+        }
+    }
+
+    /// Markup that the model wrote with a fault still gives the parameters that it meant.
+    #[test]
+    fn faulty_parameter_markup_keeps_its_parameters() {
+        for (what, body, want) in [
+            ("no close tag before a known name", "<parameter=path>\na\n<parameter=text>\nb\n</parameter>\n", json!({"path": "a", "text": "b"})),
+            ("two close tags", "<parameter=path>\na\n</parameter>\n</parameter>\n<parameter=text>\nb\n</parameter>\n", json!({"path": "a", "text": "b"})),
+            ("a name that the schema does not have", "<parameter=path>\na\n</parameter>\n<parameter=why>\nb\n</parameter>\n", json!({"path": "a", "why": "b"})),
+            ("a repeated name", "<parameter=path>\na\n</parameter>\n<parameter=path>\nb\n</parameter>\n", json!({"path": "a"})),
+            // The value names an open tag that nothing closes.
+            ("an open tag in a sentence", "<parameter=text>\nuse <parameter=x>\n</parameter>\n<parameter=path>\na\n</parameter>\n", json!({"text": "use <parameter=x>", "path": "a"})),
+        ] {
+            for wrapped in [false, true] {
+                let calls = parsed(save_tool(), wrapped, &format!("<function=save>\n{body}</function>")).tool_calls.unwrap_or_default();
+                assert_eq!(calls.len(), 1, "{what}, wrapped {wrapped}: {calls:?}");
+                assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).expect("JSON"), want, "{what}, wrapped {wrapped}");
+            }
+        }
+    }
+
+    /// Many parameter tags in one value are read in one pass, whether or not they are answered.
+    #[test]
+    fn many_parameter_tags_in_a_value_are_fast() {
+        let g = grammar();
+        for piece in ["x</parameter>", "</parameter>\n", "\n<parameter=path>", "\n<parameter=", "<parameter=a>x</parameter>", "\n<parameter=path>x</function>"] {
+            for tools in [save_tool(), Vec::new()] {
+                let started = std::time::Instant::now();
+                let mut sp = StreamParser::new(ParseOptions { tools, ..Default::default() });
+                sp.push_text(&g, &format!("<function=save><parameter=text>{}</parameter></function>", piece.repeat(100_000)));
+                assert_eq!(sp.finish(&g, "").tool_calls.len(), 1, "{piece:?}");
+                assert!(started.elapsed().as_secs() < 20, "{piece:?}: {:?}", started.elapsed());
+            }
+        }
+    }
+
+    /// Without `</parameter>` the closing `</function>` stands in an open value. The call still ends there, and what
+    /// follows is not part of it.
+    #[test]
+    fn a_missing_parameter_close_does_not_swallow_the_next_call() {
+        let g = grammar();
+        let mut sp = StreamParser::new(ParseOptions { tools: save_tool(), ..Default::default() });
+        for step in [
+            Step::Marker("<tool_call>"),
+            Step::Text("\n<function=save>\n<parameter=path>\na\n</parameter>\n<parameter=text>\nb\n</function>\n"),
+            Step::Marker("</tool_call>"),
+            Step::Marker("<tool_call>"),
+            Step::Text("\n<function=save>\n<parameter=path>\nc\n</parameter>\n</function>\n"),
+            Step::Marker("</tool_call>"),
+        ] {
+            apply(&mut sp, &g, step);
+        }
+        let d = sp.finish(&g, "");
+        assert_eq!(d.tool_calls, calls(&[("save", r#"{"path": "a"}"#), ("save", r#"{"path": "c"}"#)]));
+        assert!(!sp.in_call());
+        // The same at the end of the input, without a marker.
+        let r = parsed(save_tool(), false, "<function=save>\n<parameter=path>\na\n</parameter>\n<parameter=text>\nb\n</function>");
+        assert_eq!(r.tool_calls, Some(calls(&[("save", r#"{"path": "a"}"#)])));
+    }
+
+    /// An answer that quotes a call of an offered tool stays whole, and makes no call, inside a line and in a ``` block.
+    #[test]
+    fn a_quoted_call_of_an_offered_tool_is_text() {
+        const CALL: &str = "<function=save>\n<parameter=path>\na\n</parameter>\n</function>";
+        for text in [
+            format!("The page says: {CALL}\nI did not run it."),
+            format!("`{CALL}`"),
+            format!("- {CALL}"),
+            format!("The page holds this:\n```\n{CALL}\n```\nEnd."),
+            format!("Two blocks:\n```xml\nx\n```\ntext\n  ```\n{CALL}\n  ```"),
+            format!("A block without an end:\n```\n{CALL}"),
+        ] {
+            assert_eq!(parsed(save_tool(), false, &text), Parsed { reasoning: None, content: Some(text.clone()), tool_calls: None });
+        }
+        // At the start of a line, also with blanks before it or after a block that is closed, it is the model's call.
+        let want = Some(calls(&[("save", r#"{"path": "a"}"#)]));
+        for (lead, content) in [("", None), ("Saving.\n", Some("Saving.")), ("Saving.\n\n  \t", Some("Saving.")), ("```\nx\n```\n", Some("```\nx\n```")), ("```ls -l```\n", Some("```ls -l```"))] {
+            let r = parsed(save_tool(), false, &format!("{lead}{CALL}"));
+            assert_eq!((r.content.as_deref(), &r.tool_calls), (content, &want), "{lead:?}");
+        }
+    }
+
+    /// Many quoted function tags in one answer are read in one pass.
+    #[test]
+    fn many_function_tags_in_an_answer_are_fast() {
+        let text = "```\n<function=save>\n```\n<function=foo>\n".repeat(50_000);
+        let started = std::time::Instant::now();
+        let g = grammar();
+        let mut sp = StreamParser::new(ParseOptions { tools: save_tool(), ..Default::default() });
+        sp.push_text(&g, &text);
+        assert_eq!(sp.finish(&g, "").tool_calls.len(), 0);
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
+
+    /// An answer that quotes call markup stays whole when the name is no offered tool; with an offered name at the start of
+    /// a line it is a call.
+    #[test]
+    fn quoted_markup_with_an_unknown_name_is_text() {
+        for text in [
+            "The markup is `<function=foo>\n<parameter=a>\n1\n</parameter>\n</function>` in Qwen.",
+            "Write `<function=` and then the name.",
+            "Not a tool: <function=save_all></function>, nor <function= >, nor <function=sa>.",
+            "<function=<function=foo>",
+        ] {
+            assert_eq!(parsed(save_tool(), false, text), Parsed { reasoning: None, content: Some(text.to_string()), tool_calls: None });
+        }
+        let r = parsed(save_tool(), false, "Saving.\n<function= save >\n<parameter=path>\na\n</parameter>\n</function>");
+        assert_eq!((r.content.as_deref(), r.tool_calls), (Some("Saving."), Some(calls(&[("save", r#"{"path": "a"}"#)]))));
+        // Inside the wrapper the model does call: an unknown name reaches the client, which can answer with an error.
+        let r = parsed(save_tool(), true, "\n<function=foo>\n</function>\n");
+        assert_eq!(r.tool_calls, Some(calls(&[("foo", "{}")])));
+    }
+
+    /// Many function tags in one value are read in one pass.
+    #[test]
+    fn many_function_tags_in_a_value_are_fast() {
+        let value = "x</function>".repeat(200_000);
+        let started = std::time::Instant::now();
+        let g = grammar();
+        let mut sp = StreamParser::new(ParseOptions { tools: save_tool(), ..Default::default() });
+        sp.push_text(&g, &format!("<function=save><parameter=text>{value}</parameter></function>"));
+        assert_eq!(sp.finish(&g, "").tool_calls.len(), 1);
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
+
+    /// Values whose schema is a local reference get the kinds of the schema that it names.
+    #[test]
+    fn references_give_values_their_kinds() {
+        let tool = |properties: Value| {
+            vec![json!({"type": "function", "function": {"name": "f", "parameters": {
+                "type": "object",
+                "$defs": {
+                    "Point": {"type": "object", "properties": {"n": {"$ref": "#/$defs/Count"}, "next": {"$ref": "#/$defs/Point"}}},
+                    "Count": {"type": "integer"},
+                    "Color": {"enum": ["red", "blue"], "type": "string"},
+                    "Alias": {"$ref": "#/$defs/Point"},
+                    "A/B~C": {"type": "boolean"},
+                    "Loop": {"$ref": "#/$defs/Loop"},
+                    "Ring": {"anyOf": [{"$ref": "#/$defs/Ring"}, {"$ref": "#/$defs/Ring"}, {"$ref": "#/$defs/Ring"}]},
+                },
+                "properties": properties,
+            }}})]
+        };
+        let of = |name: &str| json!({"$ref": format!("#/$defs/{name}")});
+        for (schema, given, want) in [
+            (of("Point"), r#"{"p": "{\"n\": 1}"}"#, r#"{"p": {"n": 1}}"#),
+            (of("Alias"), r#"{"p": "{\"n\": 1}"}"#, r#"{"p": {"n": 1}}"#),
+            (of("Count"), r#"{"p": "7"}"#, r#"{"p": 7}"#),
+            (of("Color"), r#"{"p": "7"}"#, r#"{"p": "7"}"#),
+            (of("A~1B~0C"), r#"{"p": "true"}"#, r#"{"p": true}"#),
+            (json!({"anyOf": [of("Point"), {"type": "null"}]}), r#"{"p": "null"}"#, r#"{"p": null}"#),
+            (json!({"allOf": [of("Point")], "description": "x"}), r#"{"p": "{\"n\": 1}"}"#, r#"{"p": {"n": 1}}"#),
+            // A nested value of a call that came as JSON.
+            (of("Point"), r#"{"p": {"next": {"n": "3"}}}"#, r#"{"p": {"next": {"n": 3}}}"#),
+            (json!({"type": "array", "items": of("Count")}), r#"{"p": ["3"]}"#, r#"{"p": [3]}"#),
+            // References that lead to nothing, outside, or around in a circle leave a string.
+            (of("Missing"), r#"{"p": "7"}"#, r#"{"p": "7"}"#),
+            (json!({"$ref": "https://example.com/s.json"}), r#"{"p": "7"}"#, r#"{"p": "7"}"#),
+            (json!({"$ref": 3}), r#"{"p": "7"}"#, r#"{"p": "7"}"#),
+            (of("Loop"), r#"{"p": "7"}"#, r#"{"p": "7"}"#),
+            (of("Ring"), r#"{"p": "7"}"#, r#"{"p": "7"}"#),
+        ] {
+            assert_eq!(assign_schema_kinds(given, "f", &tool(json!({"p": schema}))), want, "{schema}");
+        }
+    }
+
     #[test]
     fn auto_traits() {
         fn send_sync<T: Send + Sync>() {}
@@ -1310,7 +1905,9 @@ mod tests {
             ("end token", vec![Step::Text("I'll look.\n\n"), open, Step::Text("\n<function=read"), Step::Silent("<|im_end|>"), Step::Finish("")], Some("I'll look.\n\n"), &[]),
             ("stop string", vec![Step::Text("I'll look.\n\n"), open, Step::Cut("\n<function=read"), Step::Finish("")], Some("I'll look.\n\n"), &[]),
             ("no text before it", vec![open, Step::Text("\n<function=read"), Step::Finish("")], None, &[]),
-            ("no wrapper", vec![Step::Text("Hi <function=read"), Step::Finish("")], Some("Hi "), &[]),
+            ("no wrapper", vec![Step::Text("Hi\n<function=read"), Step::Finish("")], Some("Hi\n"), &[]),
+            // In the middle of a line it is no call, so there is nothing to drop.
+            ("quoted in a line", vec![Step::Text("Hi <function=read"), Step::Finish("")], Some("Hi <function=read"), &[]),
             ("after a complete call", vec![open, Step::Text(DONE), Step::Marker("</tool_call>"), open, Step::Text("\n<function=read"), Step::Finish("")], None, &[OSLO]),
             ("text and a complete call", vec![Step::Text("I'll look.\n\n"), open, Step::Text(DONE), Step::Text("<function=read"), Step::Finish("")], Some("I'll look."), &[OSLO]),
             // Not cut inside the name: the call stays.
@@ -1325,9 +1922,11 @@ mod tests {
                 text.push_str(d.content.as_deref().unwrap_or(""));
                 released.extend(d.tool_calls);
             }
-            assert_eq!(released, calls(want), "{what}: streamed calls");
+            let mut want = calls(want);
+            want.iter_mut().for_each(|c| c.cut = what == "the name is complete");
+            assert_eq!(released, want, "{what}: streamed calls");
             let r = sp.result();
-            assert_eq!(r.tool_calls.unwrap_or_default(), calls(want), "{what}: calls");
+            assert_eq!(r.tool_calls.unwrap_or_default(), want, "{what}: calls");
             assert_eq!(r.content.as_deref(), content, "{what}: content");
             assert_eq!(text, content.unwrap_or(""), "{what}: streamed content");
         }
@@ -1730,7 +2329,8 @@ mod tests {
             ],
             reasoning: None,
             content: None,
-            calls: Some(&[("f", "{\"a\": \"z\", \"b\": \"y\"}")]),
+            // Differs from the parser specification: a repeated name keeps its first value.
+            calls: Some(&[("f", "{\"a\": \"x\", \"b\": \"y\"}")]),
         },
         StreamVector {
             id: "C16",
@@ -1855,8 +2455,9 @@ mod tests {
                 (Step::Finish(""), None),
             ],
             reasoning: None,
-            content: None,
-            calls: Some(&[("f", "{\"x\": 2}")]),
+            // Differs from the parser specification: without the wrapper, a tag that names no offered tool is text.
+            content: Some("<function= >{\"name\": \"f\", \"arguments\": {\"x\": \"2\"}}</function>"),
+            calls: None,
         },
         StreamVector {
             id: "C25",
@@ -2231,6 +2832,10 @@ mod tests {
         ("A8", "<parameter=a>x</parameter><parameter=b>y", "{\"a\": \"x\"}"),
         ("A9", "<parameter=>v</parameter>", "{\"\": \"v\"}"),
         ("A10", "<parameter=a>\"q\"\\\t\u{1}</parameter>", "{\"a\": \"\\\"q\\\"\\\\\\t\\u0001\"}"),
-        ("A11", "<parameter=k>1</parameter>junk<parameter=k>2</parameter>", "{\"k\": \"2\"}"),
+        // Differs from the parser specification: a close tag before other text is part of the value.
+        ("A11", "<parameter=k>1</parameter>junk<parameter=k>2</parameter>", "{\"k\": \"1</parameter>junk<parameter=k>2\"}"),
+        ("A12", "<parameter=k>1</parameter>\n<parameter=k>2</parameter>", "{\"k\": \"1\"}"),
+        ("A13", "<parameter=k>1</parameter>\n</parameter>\n", "{\"k\": \"1\"}"),
+        ("A14", "<parameter=k>1</parameter> and no more", "{\"k\": \"1\"}"),
     ];
 }

@@ -122,7 +122,7 @@ fn a_report_holds_none_of_the_planted_text() {
             assert!(name.len() < 4 || !t.contains(name), "{backend}: the host name is in:\n{t}");
         }
         let has = |l: &str| assert!(t.lines().any(|x| x == l), "{backend}: no line {l:?} in:\n{t}");
-        has("name: one of the user's own, which extends qwen4");
+        has("name: one of the user's own, which extends qwen4-nvfp4");
         has("  host = one other address *");
         has("  lanes = 3 *");
         has("  api_key = (set, not shown) *");

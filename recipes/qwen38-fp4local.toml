@@ -1,9 +1,10 @@
 # Built-in recipe: Qwen3.8-Flash-Next from NVIDIA's FP4-Local checkpoint, the README Quickstart configuration.
-# Copy it with `dgxer recipe show qwen38 > ~/.config/dgxer/recipes/mine.toml`, rename it, and change what you need;
-# or write a short file with `extends = "qwen38"` and only the keys you change.
+# Copy it with `dgxer recipe show qwen38-fp4local > ~/.config/dgxer/recipes/mine.toml`, rename it, and change what you
+# need; or write a short file with `extends = "qwen38-fp4local"` and only the keys you change.
+# Before v1.11 its name was qwen38, which still works.
 
 [recipe]
-name = "qwen38"
+name = "qwen38-fp4local"
 description = "Qwen3.8-Flash-Next, NVIDIA FP4-Local checkpoint, FP8 dense weights"
 
 [model]
@@ -34,5 +35,6 @@ api_key_file = "~/.config/dgxer/api-key"
 
 [requires]
 gpu_arch = "sm_121a"
-mem_available_gib = 100
+# The server takes up to 98.4 GiB while it serves; below this figure less than 8 GiB would stay spare. dgxer doctor warns.
+mem_available_gib = 107
 prepare_disk_gib = 206

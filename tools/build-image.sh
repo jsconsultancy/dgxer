@@ -112,8 +112,8 @@ dgxer image ${TAG}: this image has no default command.
 
 Copy the dgxer command to the host, then run a model with it (IMAGE is this image's name):
     mkdir dgxer && docker run --rm --entrypoint tar IMAGE -C /opt/dgxer/host -ch . | tar x -C dgxer && cd dgxer
-    bin/dgxer prepare --backend container --image IMAGE --recipe qwen4
-    bin/dgxer start   --backend container --image IMAGE --recipe qwen4
+    bin/dgxer prepare --backend container --image IMAGE --recipe qwen4-nvfp4
+    bin/dgxer start   --backend container --image IMAGE --recipe qwen4-nvfp4
 
 The servers are /opt/dgxer/<model>/dgx-serve-cuda for the models in /opt/dgxer (${MODELS[*]}). /opt/dgxer/pins.tsv lists
 the sha256 of every binary, /opt/dgxer/THIRD_PARTY_NOTICES.md the licences, and /opt/dgxer/SOURCES the source code.

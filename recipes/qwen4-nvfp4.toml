@@ -1,9 +1,9 @@
 # Built-in recipe: Qwen4-35B-A3B from NVIDIA's NVFP4 checkpoint with FP8 dense weights, the README Qwen4
-# configuration and the default recipe. Extend it with `extends = "qwen4"` in a file under
-# ~/.config/dgxer/recipes/ and set only the keys you change.
+# configuration and the default recipe. Extend it with `extends = "qwen4-nvfp4"` in a file under
+# ~/.config/dgxer/recipes/ and set only the keys you change. Before v1.11 its name was qwen4, which still works.
 
 [recipe]
-name = "qwen4"
+name = "qwen4-nvfp4"
 description = "Qwen4-35B-A3B, NVIDIA NVFP4 checkpoint, FP8 dense weights"
 
 [model]

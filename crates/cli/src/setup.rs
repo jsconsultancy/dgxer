@@ -15,10 +15,10 @@ use crate::plan::{self, Context};
 use crate::recipe::{RecipeFile, Resolved};
 use crate::settings::{self, Tool};
 use crate::screen;
-use crate::store::{DEFAULT_RECIPE, Store, user_dir};
+use crate::store::{DEFAULT_RECIPE, Store, names, user_dir};
 use crate::syscheck::{self, Finding, Host, State};
 use crate::term::{self, Busy, Row, Tone, Ui, gib};
-use crate::{service, update};
+use crate::{report, service, update};
 use anyhow::{Context as _, Result, anyhow, bail};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -82,7 +82,7 @@ const LICENSES: &[(&str, &str)] = &[
     ("nvidia/Qwen3.8-Flash-Next-NVFP4", "NVIDIA Open Model License"),
 ];
 
-/// The order of the list; other built-in recipes are not offered, but `--recipe` takes them.
+/// The order of the list, by the recipes' keys; other built-in recipes are not offered, but `--recipe` takes them.
 const OFFERED: &[&str] = &["qwen4", "qwen4-fp4local", "qwen4-1m", "qwen38", "qwen38-nvfp4"];
 
 /// The memory that the pack step needs (tools/prepare-weights.sh, MIN_MEM_GIB).
@@ -140,9 +140,21 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// The recipe's key, for files, commands and comparisons.
     fn name(&self) -> &str {
         &self.r.name
     }
+
+    /// Its name on the screen.
+    fn shown(&self) -> &str {
+        &self.r.shown
+    }
+}
+
+/// The names of recorded servers' recipes, as people see them.
+fn shown_list(keys: &[String]) -> String {
+    let n = names();
+    keys.iter().map(|k| n.shown(k)).collect::<Vec<_>>().join(", ")
 }
 
 /// What this dgxer is and where its files are.
@@ -266,9 +278,9 @@ pub fn unattended_text() -> Vec<String> {
     [
         "There is no terminal to ask on, so nothing was downloaded and nothing on this",
         "system was changed. To go on:",
-        "  dgxer setup                            asks, on a terminal",
-        "  dgxer setup --yes --recipe qwen4       asks nothing: downloads, starts",
-        "  dgxer setup --dry-run --recipe qwen4   shows what that would do",
+        "  dgxer setup                                  asks, on a terminal",
+        "  dgxer setup --yes --recipe qwen4-nvfp4       asks nothing: downloads, starts",
+        "  dgxer setup --dry-run --recipe qwen4-nvfp4   shows what that would do",
     ]
     .map(String::from)
     .to_vec()
@@ -459,7 +471,7 @@ fn candidate(me: &Me, r: Resolved) -> Result<Candidate> {
     let from = we.get("MODEL_REV").and_then(|v| accepted.iter().find(|(_, x)| x == v)).cloned();
     let prepared = from.is_some() && we.get("PACKED").is_some_and(|p| Path::new(p).is_file());
     let cache = native::hub_cache(me.env);
-    let (repo, revision) = from.or_else(|| fetch::pick_revision(&cache, &accepted)).ok_or_else(|| anyhow!("recipe {} names no checkpoint", r.name))?;
+    let (repo, revision) = from.or_else(|| fetch::pick_revision(&cache, &accepted)).ok_or_else(|| anyhow!("recipe {} names no checkpoint", r.shown))?;
     let checkpoint = r.str("prepare", "checkpoint").unwrap_or("");
     let m = me.files.join("tools/weights").join(fetch::manifest_name(checkpoint, &revision));
     let text = std::fs::read_to_string(&m).with_context(|| format!("reading {}", m.display()))?;
@@ -536,7 +548,7 @@ fn row(c: &Candidate) -> String {
     }
     let dl = if c.download == 0 { "here".into() } else { gib(c.download) };
     let prep = if c.prepared { "ready".into() } else { format!("{:.0} GiB", in_gib(c.prepare).ceil()) };
-    format!("{:<15} {:<33} {dl:>10}  {prep:>8}", term::plain(c.name(), 15), term::plain(&model, 33))
+    format!("{:<15} {:<33} {dl:>10}  {prep:>8}", term::plain(c.shown(), 15), term::plain(&model, 33))
 }
 
 /// The row's sentence, for the list that shows one at a time.
@@ -549,7 +561,7 @@ fn choose(a: &SetupArgs, ui: &mut Ui, me: &Me, store: &Store, answers: &mut Answ
     if let Some(names) = &answers.recipes {
         // Looked at again: the disk can have less space than before.
         let v = names.iter().map(|n| candidate(me, store.resolve(n)?)).collect::<Result<Vec<_>>>()?;
-        match v.iter().find_map(|c| Some(format!("{}: {}", c.name(), c.closed.as_ref()?))) {
+        match v.iter().find_map(|c| Some(format!("{}: {}", c.shown(), c.closed.as_ref()?))) {
             None => return Ok(v),
             Some(why) => ui.item("  must     ", Tone::Bad, &why),
         }
@@ -558,7 +570,7 @@ fn choose(a: &SetupArgs, ui: &mut Ui, me: &Me, store: &Store, answers: &mut Answ
         let names = if a.recipe.is_empty() { vec![DEFAULT_RECIPE.to_string()] } else { a.recipe.clone() };
         let v = names.iter().map(|n| candidate(me, store.resolve(n)?)).collect::<Result<Vec<_>>>()?;
         if let Some((c, why)) = v.iter().find_map(|c| Some((c, c.closed.as_ref()?))) {
-            ui.item("  must     ", Tone::Bad, &format!("{}: {why}", c.name()));
+            ui.item("  must     ", Tone::Bad, &format!("{}: {why}", c.shown()));
             return Err(End::Must);
         }
         answers.recipes = Some(names);
@@ -571,13 +583,13 @@ fn choose(a: &SetupArgs, ui: &mut Ui, me: &Me, store: &Store, answers: &mut Answ
     for n in &names {
         match store.resolve(n).and_then(|r| candidate(me, r)) {
             Ok(c) => v.push(c),
-            Err(e) => ui.item("  left out ", Tone::Warn, &format!("{n}: {e:#}")),
+            Err(e) => ui.item("  left out ", Tone::Warn, &format!("{}: {e:#}", store.names.shown(n))),
         }
     }
     let open: Vec<usize> = (0..v.len()).filter(|i| v[*i].closed.is_none()).collect();
     let last: Vec<usize> = last_choice(me).iter().filter_map(|n| v.iter().position(|c| c.name() == n)).filter(|i| open.contains(i)).collect();
     let default = if last.is_empty() { open.first().copied().into_iter().collect() } else { last };
-    let rows: Vec<Row> = v.iter().map(|c| Row { name: c.name().to_string(), text: row(c), hint: hint(c), closed: c.closed.clone() }).collect();
+    let rows: Vec<Row> = v.iter().map(|c| Row { name: c.shown().to_string(), text: row(c), hint: hint(c), closed: c.closed.clone() }).collect();
     ui.list(&format!("{:<15} {:<33} {:>10}  {:>8}", "Recipe", "Checkpoint", "Download", "Prepared"), &rows, &default);
     ui.blank();
     let free = native::free_bytes(&native::hub_cache(me.env)).map(|b| format!("{:.0} GiB of disk are free. ", in_gib(b).floor())).unwrap_or_default();
@@ -589,7 +601,7 @@ fn choose(a: &SetupArgs, ui: &mut Ui, me: &Me, store: &Store, answers: &mut Answ
         return Err(End::Must);
     }
     if default.iter().any(|i| v[*i].name() == DEFAULT_RECIPE) {
-        ui.text("Not sure? Press Enter for qwen4.");
+        ui.text(&format!("Not sure? Press Enter for {}.", store.names.shown(DEFAULT_RECIPE)));
     }
     let too_much = |p: &[usize]| short_disk(&needs(&p.iter().map(|i| &v[*i]).collect::<Vec<_>>())).map(|why| format!("These do not fit together: {why}. Choose fewer."));
     let picked = ui.choose("Recipes", &rows, &default, &too_much).ok_or(End::Stopped)?;
@@ -598,7 +610,7 @@ fn choose(a: &SetupArgs, ui: &mut Ui, me: &Me, store: &Store, answers: &mut Answ
     Ok(picked.into_iter().filter_map(|i| all[i].take()).collect())
 }
 
-/// The recipes of the last run.
+/// The keys of the recipes of the last run.
 fn last_choice(me: &Me) -> Vec<String> {
     let t = std::fs::read_to_string(me.state.join("setup.json")).unwrap_or_default();
     let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
@@ -644,7 +656,7 @@ fn settle(a: &SetupArgs, ui: &mut Ui, me: &Me, store: &Store, chosen: &mut [Cand
                     p.start = None;
                 }
             } else {
-                let names: Vec<String> = chosen.iter().map(|c| c.name().to_string()).collect();
+                let names: Vec<String> = chosen.iter().map(|c| c.shown().to_string()).collect();
                 p.start = ui.one_of("Which one starts now?", &names).ok_or(End::Stopped)?;
             }
             answers.start = Some(p.start);
@@ -699,15 +711,17 @@ fn weights_place(ui: &mut Ui, me: &Me, store: &Store, chosen: &mut [Candidate], 
     }
 }
 
-/// A recipe of the user's own that extends `base`: `my-qwen4`, or `my-qwen4-2` when that name holds something else. A file
-/// that says the same is used again.
+/// A recipe of the user's own that extends `base`: `my-qwen4-nvfp4`, or `my-qwen4-nvfp4-2` when that name holds something
+/// else. A file that says the same is used again.
 fn own_recipe(store: &Store, base: &str, out: Option<&Path>, port: Option<u16>) -> Result<(OwnRecipe, Resolved)> {
     let dir = user_dir().ok_or_else(|| anyhow!("HOME is not set"))?;
-    let root = base.strip_prefix("my-").unwrap_or(base);
+    let base = store.names.key(base);
+    let shown = store.names.shown(base);
+    let root = shown.strip_prefix("my-").unwrap_or(shown);
     for n in 1..100 {
         let name = if n == 1 { format!("my-{root}") } else { format!("my-{root}-{n}") };
         let path = dir.join(format!("{name}.toml"));
-        let text = own_text(&name, base, out, port);
+        let text = own_text(&name, base, shown, out, port);
         let there = std::fs::read_to_string(&path).ok();
         if name == base || there.as_ref().is_some_and(|t| *t != text) {
             continue;
@@ -719,8 +733,13 @@ fn own_recipe(store: &Store, base: &str, out: Option<&Path>, port: Option<u16>) 
     bail!("{} holds too many recipes named my-{root}", dir.display())
 }
 
-fn own_text(name: &str, base: &str, out: Option<&Path>, port: Option<u16>) -> String {
-    let mut t = format!("# Written by dgxer setup. Everything that is not here comes from the recipe {base}.\n[recipe]\nname = \"{name}\"\nextends = \"{base}\"\n");
+/// `base` is the parent's key, which a release from before the new names knows too, and `shown` the name that people see.
+fn own_text(name: &str, base: &str, shown: &str, out: Option<&Path>, port: Option<u16>) -> String {
+    let mut t = format!("# Written by dgxer setup. Everything that is not here comes from the recipe {shown}.\n");
+    if shown != base {
+        t.push_str(&format!("# {base} is its name before v1.11. It stands here because every release knows it, also after a rollback.\n"));
+    }
+    t.push_str(&format!("[recipe]\nname = \"{name}\"\nextends = \"{base}\"\n"));
     if let Some(o) = out {
         t.push_str(&format!("\n[prepare]\nout = {}\n", toml::Value::String(o.display().to_string())));
     }
@@ -750,7 +769,7 @@ fn servers(a: &SetupArgs, ui: &mut Ui, me: &Me, chosen: &[Candidate], p: &mut Pl
     p.stop = recs.into_iter().map(|r| r.recipe).collect();
     if a.yes && !p.stop.is_empty() {
         // Somebody may be using it, and nobody can be asked.
-        ui.item("  must     ", Tone::Bad, &format!("the server {} runs, and --yes stops no server: run dgxer stop first", p.stop.join(", ")));
+        ui.item("  must     ", Tone::Bad, &format!("the server {} runs, and --yes stops no server: run dgxer stop first", shown_list(&p.stop)));
         return Err(End::Must);
     }
     Ok(())
@@ -855,11 +874,19 @@ fn key_file(env: Env, r: &Resolved) -> Result<Option<PathBuf>> {
     r.str("serve", "api_key_file").filter(|k| !k.is_empty()).map(|k| Ok(PathBuf::from(plan::expand_path(k, env)?))).transpose()
 }
 
+/// Whether to tell the user about allowed_hosts: other machines can reach a server of `r`, it asks for no key, and that
+/// setting names no host yet. Such a server answers only to host names that it knows (SETTINGS.md, "Host names").
+pub fn host_names_hint(r: &Resolved) -> bool {
+    let set = |k| r.str("serve", k).is_some_and(|v| !v.is_empty());
+    !set("allowed_hosts") && !set("api_key") && !set("api_key_file") && report::listens(r.str("serve", "host").unwrap_or("127.0.0.1")) != "this machine only"
+}
+
 /// What a client needs to know about the server that a recipe starts.
 pub fn server_of(r: &Resolved, env: &dyn Fn(&str) -> Option<String>) -> Result<clients::Server> {
     let (host, port) = address(r);
     let model = r.str("serve", "model").unwrap_or("dgxer").to_string();
-    Ok(clients::Server { host, port, model, key_file: key_file(env, r)?.map(|k| k.display().to_string()) })
+    let context = r.get("serve", "max_model_len").and_then(|v| v.as_integer()).and_then(|v| usize::try_from(v).ok()).unwrap_or(clients::DEFAULT_CONTEXT);
+    Ok(clients::Server { host, port, model, context: Some(context), key_file: key_file(env, r)?.map(|k| k.display().to_string()) })
 }
 
 // --- 4. the summary ---------------------------------------------------------------------------------------------------
@@ -903,7 +930,7 @@ fn summary(ui: &mut Ui, me: &Me, chosen: &[Candidate], p: &Plan) {
         if !seen.contains(&c.out.as_path()) {
             seen.push(&c.out);
             nothing = false;
-            say("prepare", format!("{}: up to {:.0} GiB in {}", c.name(), in_gib(c.prepare).ceil(), c.out.display()));
+            say("prepare", format!("{}: up to {:.0} GiB in {}", c.shown(), in_gib(c.prepare).ceil(), c.out.display()));
         }
     }
     if chosen.iter().any(|c| !c.prepared) {
@@ -922,17 +949,20 @@ fn summary(ui: &mut Ui, me: &Me, chosen: &[Candidate], p: &Plan) {
     }
     if !p.stop.is_empty() {
         nothing = false;
-        say("stop", format!("the running server {}", p.stop.join(", ")));
+        say("stop", format!("the running server {}", shown_list(&p.stop)));
     }
     if let Some(i) = p.start {
         let (host, port) = address(&chosen[i].r);
         let who = if ["127.0.0.1", "localhost", "::1"].contains(&host.as_str()) { "for this machine only" } else { "for other machines too" };
         if p.running {
-            say("start", format!("nothing: {} runs already on port {port}", chosen[i].name()));
+            say("start", format!("nothing: {} runs already on port {port}", chosen[i].shown()));
         } else {
             nothing = false;
-            say("start", format!("{} on port {port}, {who}, then one test request", chosen[i].name()));
+            say("start", format!("{} on port {port}, {who}, then one test request", chosen[i].shown()));
         }
+    }
+    if chosen.iter().any(|c| host_names_hint(&c.r)) {
+        say("names", "no key: unknown host names get 403; add allowed_hosts = \"NAME,...\"".into());
     }
     if let Some(u) = &p.unit {
         nothing = false;
@@ -969,7 +999,7 @@ fn carry_out(ui: &mut Ui, me: &Me, record: &Record, chosen: &[Candidate], p: &Pl
         if !ok {
             return Err(End::Failed(anyhow!("the running server did not stop:\n{}", tail.join("\n"))));
         }
-        ui.progress_done(&format!("  stop       {} stopped", p.stop.join(", ")));
+        ui.progress_done(&format!("  stop       {} stopped", shown_list(&p.stop)));
     }
     let mut done: Vec<&Path> = Vec::new();
     for c in chosen.iter().filter(|c| !c.prepared) {
@@ -1105,7 +1135,7 @@ fn prepare(ui: &mut Ui, me: &Me, c: &Candidate) -> Step<()> {
             }
         }
     }
-    Err(End::Failed(anyhow!("preparing {} failed. The last lines are above, and everything is in {}. Run dgxer setup again to go on from the last finished step", c.name(), me.state.join("setup.log").display())))
+    Err(End::Failed(anyhow!("preparing {} failed. The last lines are above, and everything is in {}. Run dgxer setup again to go on from the last finished step", c.shown(), me.state.join("setup.log").display())))
 }
 
 /// Runs `dgxer prepare`. The inner error: it failed, and its last lines are on the screen.
@@ -1195,9 +1225,9 @@ fn start(ui: &mut Ui, me: &Me, c: &Candidate, p: &Plan) -> Step<()> {
         for l in tail.iter().rev().take(20).rev() {
             ui.line(&format!("    {}", term::plain(l, 400)));
         }
-        return Err(End::Failed(anyhow!("the server did not start. The weights are ready: when the cause is gone, run dgxer start --recipe {} --detach", c.name())));
+        return Err(End::Failed(anyhow!("the server did not start. The weights are ready: when the cause is gone, run dgxer start --recipe {} --detach", c.shown())));
     }
-    ui.progress_done(&format!("  start      {} is ready after {}", c.name(), term::duration(t0.elapsed())));
+    ui.progress_done(&format!("  start      {} is ready after {}", c.shown(), term::duration(t0.elapsed())));
     Ok(())
 }
 
@@ -1218,7 +1248,7 @@ fn wait_for_unit(ui: &mut Ui, c: &Candidate, t0: Instant) -> Step<()> {
             return Err(End::Stopped);
         }
         if native::health(&host, port, Duration::from_secs(1)) == Some(200) {
-            ui.progress_done(&format!("  start      {} is ready after {}, started by its service", c.name(), term::duration(t0.elapsed())));
+            ui.progress_done(&format!("  start      {} is ready after {}, started by its service", c.shown(), term::duration(t0.elapsed())));
             return Ok(());
         }
         let failed = Command::new("systemctl").args(["--user", "is-failed", "--quiet", service::UNIT]).status().is_ok_and(|s| s.success());
@@ -1338,7 +1368,7 @@ fn finish(ui: &mut Ui, me: &Me, chosen: &[Candidate], p: &Plan, took: Duration) 
     if let Some(i) = p.start {
         let c = &chosen[i];
         let s = server_of(&c.r, me.env)?;
-        ui.line(&format!("  Running: {} at {}, model {}. Setup took {}.", c.name(), s.url(), s.model, term::duration(took)));
+        ui.line(&format!("  Running: {} at {}, model {}. Setup took {}.", c.shown(), s.url(), s.model, term::duration(took)));
         let (here, other): (Vec<_>, Vec<_>) = clients::TOOLS.iter().partition(|(t, _)| clients::on_path(t, &path));
         for (t, name) in &here {
             ui.blank();
@@ -1363,7 +1393,7 @@ fn finish(ui: &mut Ui, me: &Me, chosen: &[Candidate], p: &Plan, took: Duration) 
     } else {
         ui.line(&format!("  Ready. Setup took {}. To start:", term::duration(took)));
         for c in chosen {
-            ui.line(&format!("    dgxer start --recipe {} --detach", c.name()));
+            ui.line(&format!("    dgxer start --recipe {} --detach", c.shown()));
         }
     }
     ui.blank();
@@ -1451,8 +1481,11 @@ mod tests {
     #[test]
     fn a_recipe_of_the_users_own_resolves_and_keeps_an_odd_path() {
         let st = Store::load(None).unwrap();
-        let t = own_text("my-qwen4", "qwen4", Some(Path::new("/mnt/a \"b\"/w")), Some(8101));
-        let r = st.resolve_file(&RecipeFile::parse(&t, "/x/my-qwen4.toml", Some("my-qwen4")).unwrap()).unwrap();
+        let t = own_text("my-qwen4-nvfp4", "qwen4", "qwen4-nvfp4", Some(Path::new("/mnt/a \"b\"/w")), Some(8101));
+        // Every release can read the file: it says the old name, and explains it.
+        assert!(t.contains("\nextends = \"qwen4\"\n") && t.contains("comes from the recipe qwen4-nvfp4.\n# qwen4 is its name before v1.11."), "{t}");
+        assert!(!own_text("my-qwen4-bf16", "qwen4-bf16", "qwen4-bf16", None, None).contains("before v1.11"));
+        let r = st.resolve_file(&RecipeFile::parse(&t, "/x/my-qwen4-nvfp4.toml", Some("my-qwen4-nvfp4")).unwrap()).unwrap();
         r.check_cross().unwrap();
         assert_eq!(r.str("prepare", "out"), Some("/mnt/a \"b\"/w"));
         assert_eq!(address(&r), ("127.0.0.1".to_string(), 8101));

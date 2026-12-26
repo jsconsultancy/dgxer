@@ -15,9 +15,10 @@ struct Batch {
 
 struct Row {
     row: u64,
+    /// The stored bytes, as many as the fixture's checkpoint holds for a row, then zeros up to ROW_BYTES. At Qwen4 a
+    /// checkpoint stores 128 FP8 bytes or 256 BF16 bytes.
     raw: [u8; ROW_BYTES],
-    /// The dequantised row: PLE_HEAD values (160 at Qwen3.8, 128 at Qwen4). ROW_BYTES is the stored
-    /// size (160 FP8 bytes, 256 BF16 bytes), so the two differ at Qwen4.
+    /// The dequantised row: PLE_HEAD values (160 at Qwen3.8, 128 at Qwen4).
     bf16: [u16; dgx_shapes::PLE_HEAD],
 }
 
@@ -88,10 +89,14 @@ fn fixture() -> Option<Fixture> {
             Batch { name, query_start_loc, contexts, input_ids, ids }
         })
         .collect();
+    // The file ends with the rows: a number, the stored bytes and the dequantised values.
+    let stored = r.0.len() / n_rows - 8 - 2 * dgx_shapes::PLE_HEAD;
+    assert!(stored == dgx_shapes::PLE_HEAD || stored == ROW_BYTES, "{stored} bytes in a row");
     let rows = (0..n_rows)
         .map(|_| {
             let row = r.i64() as u64;
-            let raw = r.take(ROW_BYTES).try_into().unwrap();
+            let mut raw = [0u8; ROW_BYTES];
+            raw[..stored].copy_from_slice(r.take(stored));
             let bf16 = std::array::from_fn(|_| r.u16());
             Row { row, raw, bf16 }
         })

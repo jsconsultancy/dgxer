@@ -4,6 +4,44 @@ What changed for the people who run dgxer, newest first. The full notes of a rel
 [release page](https://github.com/salient-data/dgxer/releases). Prepared weights stay valid across releases unless an entry
 says otherwise.
 
+## v1.11
+
+- **New: image input for both models.** It is off by default in every recipe. Turn it on with `vision = true` in the recipe's
+  `[serve]` table, or with `--set vision=true` on `dgxer start`. No other setting changes with it. Send pictures as `data:` URIs,
+  in PNG, JPEG, GIF or WebP.
+- With image input on, the server checks at its start whether the memory is enough for everything it will need. If not, it does
+  not start, and names what is missing and which settings give room. `dgxer doctor --set vision=true` says the same before.
+- **Clearer recipe names.** `qwen4` is now `qwen4-nvfp4`, `qwen4-1m` is `qwen4-nvfp4-1m`, and `qwen38` is `qwen38-fp4local`. The old
+  names keep working in commands, in your own recipes and in service units. The settings are the same, and no weights are prepared
+  again. JSON output keeps the old names in its fields and has the new one in `display_name`.
+- **Changed: a video or audio part in a message gets HTTP 400** that names the part. Before, some routes replaced it by a note and
+  answered. In a tool result it becomes a short note on every route, and the conversation goes on.
+- With Qwen4 and image input off, a picture becomes a short note, as with Qwen3.8. Before, `/v1/chat/completions` answered with
+  HTTP 400.
+- **Changed: a server without an API key checks the name under which it is called.** IP addresses, `localhost`, the machine's own
+  name and its `.local` name work as before. Add another name in the recipe's `[serve]` table: `allowed_hosts = "spark.example"`,
+  several as `"a,b"`. Any other name gets HTTP 403, and the message names the setting. With an API key nothing changes.
+- **Changed: every `POST` request needs the header `Content-Type: application/json`.** Claude Code, Codex and opencode send it.
+  With `curl`, add `-H 'Content-Type: application/json'`.
+- **Changed: the rules for reading tool calls are stricter.** A call without the `<tool_call>` wrapper counts only at the start of a
+  line, outside a code block, and with the name of a tool that the request offers. Text inside an argument stays text. A
+  repeated argument keeps its first value.
+- **Changed: when a tool call is cut short, its arguments are open JSON,** without the closing brace. `/v1/messages` without a
+  stream leaves the call out.
+- `/v1/messages` answers with the stop reason `model_context_window_exceeded` when the context is full.
+- Arguments of tools whose schema uses `$ref` get the right type.
+- Stop strings apply to the text of the answer only.
+- Fixed: a reply that repeats long parts of the conversation could come out different in a later part.
+- `top_p` must lie between 0 and 1. Any other value gets HTTP 400.
+- `dgxer connect claude` prints the setting that makes Claude Code sum up a long session before the server's context is full.
+- Exit code 72: the engine stopped on an error. `dgxer service` starts the server again.
+- The server refuses a prepared weight file that is shorter than it should be, and says so at the start. Prepare the recipe again
+  in that case.
+- `dgxer report` says whether `allowed_hosts` is set, without its value.
+- `dgxer doctor` warns when less than 107 GiB are available for Qwen3.8 (before: 100 GiB). It does not refuse a start.
+
+Known issues are in the [issue list](https://github.com/salient-data/dgxer/issues).
+
 ## v1.10 (December 2026)
 
 - `install.sh` installs from the published container image by default. It needs no Rust and no CUDA Toolkit.
@@ -39,12 +77,6 @@ Not in v1.10: a request with a thinking budget, an output constraint or a forced
 without drafts, its thinking included. A budget within 256 tokens of `max_tokens` keeps the drafts.
 A request with an answer format (a JSON schema, for example) and tools still gets its answer in that format at once: the model
 cannot call a tool and may invent the answer.
-
-Known issues, planned for v1.11 (the README's "Known limits" has the ways around them):
-
-- Text that repeats long parts of the conversation can change a later part of the reply a little.
-- A stop string that is part of `<|im_end|>`, such as `end`, can match at the end of a reply and leave `<|im_` in the text.
-- If the server stops answering, restart it.
 
 ## v1.9 (2026-12-23)
 
