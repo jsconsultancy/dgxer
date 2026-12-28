@@ -684,7 +684,8 @@ pub fn stop(rec: &RunRecord, record_path: &Path, timeout: Duration, force: bool)
 
 /// Native dgxer servers running now, from /proc: (pid, executable) for every process whose executable is a
 /// dgx-serve-cuda binary (installed as dgx-serve-cuda-<model>), recorded or not. One that is exiting counts, because it
-/// can still hold its memory; its executable reads "dgx-serve-cuda (exiting)".
+/// can still hold its memory; its executable reads "dgx-serve-cuda (exiting)". One that only answers a question
+/// ([`only_answers`]) loads nothing and does not count.
 pub fn running_servers() -> Vec<(u32, String)> {
     let mut v = Vec::new();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -700,12 +701,18 @@ pub fn running_servers() -> Vec<(u32, String)> {
             }
         };
         let name = Path::new(&exe).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        if name == "dgx-serve-cuda" || name.starts_with("dgx-serve-cuda-") {
+        if (name == "dgx-serve-cuda" || name.starts_with("dgx-serve-cuda-")) && !only_answers(pid) {
             v.push((pid, exe));
         }
     }
     v.sort();
     v
+}
+
+/// Whether a serve binary was started to print its settings or its memory need, and then ends.
+fn only_answers(pid: u32) -> bool {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    line.split(|b| *b == 0).skip(1).any(|a| [&b"--check-memory"[..], b"--print-config", b"--settings-json"].contains(&a))
 }
 
 /// Whether `pid` is `ancestor` or one of its descendants.

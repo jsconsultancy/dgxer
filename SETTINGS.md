@@ -26,6 +26,12 @@ Precedence, highest first:
 3. the config file: `--config PATH`, else the file `DGX_CONFIG` names;
 4. the built-in default.
 
+A server that `dgxer start` runs in a container reads only the recipe's settings, not the variables of your shell. The start
+names the variables that it leaves out. It stops when `DGX_API_KEY`, `DGX_API_KEY_FILE` or `DGX_HOST` asks for something else
+than the recipe, and names the setting to use.
+
+In a recipe, `api_key_file` names a file, or is `"unset"` for a server without a key.
+
 These are errors, so a typo cannot pass silently:
 
 - a setting given twice on the command line, by any of its flags. Before the settings table the last flag won;

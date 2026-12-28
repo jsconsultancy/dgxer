@@ -13,6 +13,7 @@ pub mod engine;
 pub mod grammar;
 mod intake;
 pub mod mock;
+pub mod net;
 pub mod parser;
 pub mod pictures;
 pub mod pixels;
@@ -168,6 +169,8 @@ pub fn app_state_with_files(
         vision: vision_template,
         prompt_tokens_total: AtomicU64::new(0),
         generation_tokens_total: AtomicU64::new(0),
+        cache_queries_total: AtomicU64::new(0),
+        cache_hits_total: AtomicU64::new(0),
         requests_total: AtomicU64::new(0),
         real_vocab: rv,
         prep_delay_ms: AtomicU64::new(0),

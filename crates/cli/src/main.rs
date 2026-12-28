@@ -283,7 +283,11 @@ fn env(k: &str) -> Option<String> {
 }
 
 fn store() -> Result<Store> {
-    Store::load(user_dir().as_deref())
+    let st = Store::load(user_dir().as_deref())?;
+    for b in &st.bad {
+        eprintln!("dgxer: left out {}", b.why);
+    }
+    Ok(st)
 }
 
 fn resolve(store: &Store, name: &str, sets: &[String]) -> Result<Resolved> {
@@ -366,7 +370,8 @@ fn run_cmd(c: &PlanCmd, dir: &Path) -> Result<()> {
 /// The `DGX_*` variables of this environment: the server reads them as its environment layer, so the config check
 /// before a start sees them too.
 fn dgx_env() -> Vec<(String, String)> {
-    std::env::vars().filter(|(k, _)| k.starts_with("DGX_")).collect()
+    // One that is not text is left out: std::env::vars would panic on any such variable.
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| k.starts_with("DGX_")).collect()
 }
 
 /// A printed setting's value without TOML string quotes.
@@ -380,8 +385,10 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
         RecipeCmd::List { json } => {
             let mut rows = Vec::new();
             for e in &st.entries {
-                let r = st.resolve(&e.file.name)?;
-                rows.push((e, r));
+                match st.resolve(&e.file.name) {
+                    Ok(r) => rows.push((e, r)),
+                    Err(why) => eprintln!("dgxer: left out {}: {why:#}", e.file.from),
+                }
             }
             if json {
                 let v: Vec<serde_json::Value> = rows
@@ -504,6 +511,7 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
             Ok(())
         }
         RecipeCmd::Validate { target, serve_bin, no_binary } => {
+            let mut failed = 0;
             let targets: Vec<Resolved> = match &target {
                 Some(t) if t.ends_with(".toml") || Path::new(t).is_file() => {
                     let text = std::fs::read_to_string(t).with_context(|| format!("reading {t}"))?;
@@ -511,10 +519,26 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                     vec![st.resolve_file(&f)?]
                 }
                 Some(name) => vec![st.resolve(name)?],
-                None => st.entries.iter().map(|e| st.resolve(&e.file.name)).collect::<Result<_>>()?,
+                None => {
+                    for b in &st.bad {
+                        println!("FAILED  {}: {}", b.name, b.why);
+                        failed += 1;
+                    }
+                    let mut good = Vec::new();
+                    for e in &st.entries {
+                        match st.resolve(&e.file.name) {
+                            Ok(r) => good.push(r),
+                            Err(why) => {
+                                println!("FAILED  {}: {why:#}", e.file.name);
+                                failed += 1;
+                            }
+                        }
+                    }
+                    good
+                }
             };
             let own = own_container_install()?;
-            let mut failed = 0;
+            let checked = targets.len() + failed;
             for r in &targets {
                 // A named serve binary is asked whatever the recipe's backend is.
                 let image = if serve_bin.is_some() { None } else { image_for(r, None, None, own.as_ref()) };
@@ -527,7 +551,7 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                 }
             }
             if failed > 0 {
-                bail!("{failed} of {} recipes failed validation", targets.len());
+                bail!("{failed} of {} recipes failed validation", checked);
             }
             Ok(())
         }
@@ -556,6 +580,7 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
 /// Returns a note for the ok line.
 fn validate(r: &Resolved, serve_bin: Option<&Path>, image: Option<&str>, no_binary: bool) -> Result<String> {
     r.check_cross()?;
+    r.check_key_file()?;
     if no_binary {
         return Ok(" (layout and cross-table checks; serve binary not consulted)".into());
     }
@@ -605,6 +630,14 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
     }
     let own = own_container_install()?;
     let backend = plan::backend_for(a.backend.map(Backend::from), &r, own.is_some());
+    if stage == "start" {
+        r.check_key_file()?;
+        if backend == Backend::Container {
+            for l in plan::check_shell_variables(&r, &dgx_env(), &env)? {
+                eprintln!("dgxer: {l}");
+            }
+        }
+    }
     if let (Some(o), "build", None) = (&own, stage, a.backend) {
         bail!(
             "this dgxer runs the prebuilt image {}: there is nothing to build. To build dgxer on this machine, run install.sh --from-source, or name --backend in a source tree",
@@ -927,6 +960,9 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
             bail!("the packed weights {pk} (from {}) are missing: run dgxer prepare --backend container --recipe {}", wpath.display(), r.shown);
         }
     }
+    if let Some(missing) = plan::missing_input(&we) {
+        bail!("{missing} (from {}) is missing. dgxer setup --recipe {} downloads and prepares what is missing", wpath.display(), r.shown);
+    }
     let p = plan::start_plan(r, ctx, Backend::Container, Some(&we), image)?;
     let dir = native::state_dir(&env)?;
     let starting = native::start_lock(&dir, &r.name)?;
@@ -996,7 +1032,7 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
     let short = &id[..id.len().min(12)];
     eprintln!("dgxer: started container {name} ({short}) from {image}; waiting for /health on {}:{port} (docker logs {name})", native::probe_host(&host));
     let t0 = std::time::Instant::now();
-    let mut other = false;
+    let (mut other, mut silent) = (false, false);
     loop {
         match native::container_answer(|| native::container_pid(&rec), &host, port, Duration::from_secs(2)) {
             native::Answer::Own => {
@@ -1017,17 +1053,24 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
             native::Answer::Nobody => {}
         }
         let state = native::liveness(&rec);
-        if state != Liveness::Running || t0.elapsed() > Duration::from_secs(a.wait) {
-            let logs = native::output_of(&["docker", "logs", "--tail", "20", &id]).unwrap_or_default();
+        if let (Liveness::Other(e), false) = (&state, silent) {
+            // The container may well run: only docker's own word that it ended counts as an end.
+            eprintln!("dgxer: the state of the container {name} is {e}; still waiting");
+            silent = true;
+        }
+        if state == Liveness::Gone || t0.elapsed() > Duration::from_secs(a.wait) {
+            let logs = container_log(&id, "20");
             let taken = if other { format!("another process answers /health on {}:{port}; ", native::probe_host(&host)) } else { String::new() };
-            let why = if state == Liveness::Running {
-                format!("{taken}no /health 200 from the container within {} s; it still runs (dgxer stop --recipe {})", a.wait, r.shown)
-            } else {
-                format!("{taken}the container exited")
+            let why = match &state {
+                Liveness::Gone => {
+                    let _ = std::fs::remove_file(&rp);
+                    let ended = native::output_of(&["docker", "inspect", "-f", report::ENDED_FORMAT, &id]).and_then(|l| report::parse_ended(l.trim()));
+                    let how = ended.map(|e| format!(" with code {}{}", e.code, if e.out_of_memory { ", out of memory" } else { "" })).unwrap_or_default();
+                    format!("{taken}the container exited{how}")
+                }
+                Liveness::Other(e) => format!("{taken}no /health 200 from the container within {} s; its state is {e}, so its record stays (dgxer status, dgxer stop --recipe {})", a.wait, r.shown),
+                _ => format!("{taken}no /health 200 from the container within {} s; it still runs (dgxer stop --recipe {})", a.wait, r.shown),
             };
-            if state != Liveness::Running {
-                let _ = std::fs::remove_file(&rp);
-            }
             bail!("{why}; docker logs {name} --tail 20:\n{logs}");
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -1301,6 +1344,9 @@ fn server_memory_need(r: &Resolved, image: Option<&str>, src: Option<&Path>, ser
     let weights = plan::out_dir(r, &ctx)?.join("weights.env");
     let text = std::fs::read_to_string(&weights).with_context(|| format!("the weights are not prepared ({})", weights.display()))?;
     let we = plan::parse_weights_env(&text)?;
+    if let Some(missing) = plan::missing_input(&we) {
+        bail!("{missing} (from {}) is missing", weights.display());
+    }
     let (backend, serve_bin) = match image {
         Some(_) => (Backend::Container, None),
         None => {
@@ -1420,7 +1466,7 @@ fn doctor_checks(r: &Resolved, backend: Option<Backend>, image: Option<&str>, re
     let snaps: Vec<PathBuf> = (r.accepted_revisions().iter())
         .map(|(p, v)| hub.join(format!("models--{}", p.replace('/', "--"))).join("snapshots").join(v))
         .collect();
-    checks.push(if let Some(snap) = snaps.iter().find(|s| s.is_dir()) {
+    checks.push(if let Some(snap) = snaps.iter().find(|s| s.join("config.json").is_file()) {
         c(Level::Ok, "checkpoint", snap.display().to_string())
     } else {
         c(Level::Warn, "checkpoint", format!("{repo_id} @ {rev} is not in the Hub cache ({}): dgxer prepare needs it", snaps[0].display()))
@@ -1440,6 +1486,7 @@ fn doctor_checks(r: &Resolved, backend: Option<Backend>, image: Option<&str>, re
     let need = r.get("requires", "prepare_disk_gib").and_then(|v| v.as_integer());
     checks.push(native::disk_check(native::free_bytes(&out), need, prepared, &out));
     match (r.str("serve", "api_key_file").filter(|k| !k.is_empty()), missing_api_key_file(&r)?) {
+        _ if r.check_key_file().is_err() => checks.push(c(Level::Fail, "api key", r.check_key_file().unwrap_err().to_string())),
         (_, Some(p)) => checks.push(c(Level::Fail, "api key", api_key_help(&p).replace('\n', " "))),
         (Some(k), None) => checks.push(c(Level::Ok, "api key", plan::expand_path(k, &env)?)),
         (None, None) => {
@@ -1514,14 +1561,19 @@ fn doctor_cmd(recipe: &str, backend: Option<Backend>, image: Option<&str>, sets:
     Ok(())
 }
 
+/// The last `lines` lines of a container's log: its output and its errors, where the server writes its messages.
+fn container_log(id: &str, lines: &str) -> String {
+    let o = std::process::Command::new("docker").args(["logs", "--tail", lines, id]).output();
+    o.map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default()
+}
+
 /// The text of a recorded server's log, for the report's counts: the last 8 MiB of its file, or docker's last 20,000
 /// lines. Empty when there is none.
 fn server_log(r: &RunRecord) -> String {
     use std::io::{Read as _, Seek as _, SeekFrom};
     const MOST: u64 = 8 << 20;
     if let Some(id) = &r.container {
-        let o = std::process::Command::new("docker").args(["logs", "--tail", "20000", id]).output();
-        return o.map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+        return container_log(id, "20000");
     }
     let read = |p: &str| -> std::io::Result<Vec<u8>> {
         let mut f = std::fs::File::open(p)?;
@@ -1600,6 +1652,7 @@ fn report_cmd(recipe: &str, backend: Option<Backend>, image: Option<&str>, sets:
 fn service_cmd(recipe: &str) -> Result<()> {
     let r = store()?.resolve(recipe)?;
     r.check_cross()?;
+    r.check_key_file()?;
     let exe = std::env::current_exe().context("finding this dgxer's path")?;
     // An update moves PREFIX/bin/dgxer to the new release; the versioned path would keep the unit on the old one.
     let bin = update::prefix_of_exe(&exe).map(|p| p.join("bin/dgxer")).unwrap_or(exe);

@@ -361,5 +361,87 @@ done
 serve_dry env MODEL_REV="$FP4" DENSE_PRECISION=bf16 >/dev/null; (( $? == 3 )) || bad="$bad bf16-of-fp4-local-accepted"
 if [[ -z "$bad" ]]; then pass T15 "all three Qwen4 revisions start the Qwen4 server"; else fail T15 "wrong server or model name:$bad"; fi
 
-(( SKIPPED == 0 )) || echo "$SKIPPED tests skipped: they need the Qwen4 snapshot (Q4_SNAP)"
+# --- T16: a step that fails or is stopped ----------------------------------------------------------------------------
+# A small copy of the tools with a manifest of tiny files, and a docker that plays the image: B16 holds its files.
+A16="$TMP/t16"; B16="$TMP/b16"; H16="$TMP/h16/models--nvidia--Qwen4-35B-A3B-NVFP4/snapshots/$NEW4"; O16="$TMP/o16"; P16="$O16/packed/qwen4-35b-nvidia-${NEW4:0:8}.dgxw"
+mkdir -p "$A16/tools/weights" "$B16" "$H16/tokenizer-compat"
+cp "$PREP" "$A16/tools/"; cp "$ROOT/tools/weights/packs.tsv" "$A16/tools/weights/"; cp -r "$ROOT/docker" "$A16/" 2>/dev/null
+echo config > "$H16/config.json"; echo template > "$H16/tokenizer-compat/chat_template.jinja"
+echo tok > "$B16/tokenizer.json"
+{ printf 'DGXW0001\0\0\0\0\0\0\0\0%s' "$NEW4"; head -c 200 /dev/zero; } > "$B16/good"
+{ printf 'DGXW0001\0\0\0\0\0\0\0\0%s' "$NEW4"; head -c 200 /dev/zero | tr '\0' x; } > "$B16/bad"
+row16() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$(stat -c %s "$3")" "$(sha256sum "$3" | cut -d' ' -f1)"; }
+{ row16 hub config.json "$H16/config.json"; row16 hub tokenizer-compat/chat_template.jinja "$H16/tokenizer-compat/chat_template.jinja"
+  row16 tokenizer tokenizer.json "$B16/tokenizer.json"; row16 packed "${P16##*/}" "$B16/good"; } > "$A16/tools/weights/qwen4-nvfp4-${NEW4:0:8}.manifest"
+cat > "$B16/docker" <<'STUB'
+#!/usr/bin/env bash
+B="$(dirname "$0")"; echo "docker $*" >> "$B/calls.log"
+case "$1" in
+  image) printf '%064d\n' 7; exit 0 ;;
+  rm) touch "$B/removed-${!#}"; exit 0 ;;
+  run) ;;
+  *) exit 0 ;;
+esac
+a=("$@"); for ((i = 0; i < $#; i++)); do
+  case "${a[i]}" in --cidfile) [[ ! -e "${a[i+1]}" ]] || { echo "docker: container ID file found" >&2; exit 125; }; echo c16 > "${a[i+1]}" ;;
+    -v) [[ "${a[i+1]}" != *:/out ]] || out="${a[i+1]%:/out}" ;; esac
+done
+case " $* " in
+  *" --entrypoint grep "*) exit 0 ;;
+  *csf_decode.py*) exit "$(cat "$B/verify" 2>/dev/null || echo 0)" ;;
+  *qwen4_tokenizer.py*) cp "$B/tokenizer.json" "$out/tokenizer/" ;;
+  *" cold "*)
+    [[ ! -e "$B/slow" ]] || { head -c 50 "$B/good" > "$out/packed/${!###*/}"; trap '' INT TERM; touch "$B/started"
+      for ((i = 0; i < 200; i++)); do [[ ! -e "$B/removed-c16" ]] || exit 137; sleep 0.1; done; exit 0; }
+    cp "$B/$(cat "$B/pack" 2>/dev/null || echo good)" "$out/packed/${!###*/}" ;;
+esac
+STUB
+printf '#!/usr/bin/env bash\necho Avail; cat "%s/avail"\n' "$B16" > "$B16/df"
+chmod +x "$B16/docker" "$B16/df"; echo 100000000000 > "$B16/avail"
+prep16() { PATH="$B16:/usr/bin:/bin" HF_HUB_CACHE="$TMP/h16" XDG_STATE_HOME="$TMP/s16" MIN_MEM_GIB=0 bash "$A16/tools/prepare-weights.sh" --checkpoint qwen4 --image dgxer:test --out "$O16" "$@" 2>&1; }
+# want16 RC: the last run ended with it.
+want16() { (( N16_RC == $1 )) || bad="$bad [$2: exit $N16_RC, want $1: $(tail -2 <<<"$N16" | tr '\n' '|')]"; }
+if ! live="$(PATH="$B16:/usr/bin:/bin" bash "$PREP" --check-servers 2>&1)"; then skip T16 "a dgxer server runs here: $live"
+else
+  bad=""
+  N16="$(prep16)"; N16_RC=$?; want16 0 first; cmp -s "$P16" "$B16/good" || bad="$bad no-pack"
+  N16="$(prep16)"; N16_RC=$?; want16 0 again; grep -q 'step pack: done earlier, skipped' <<<"$N16" || bad="$bad not-skipped"
+  # A pack with a wrong hash: the earlier pack stays, and the next run packs again.
+  echo bad > "$B16/pack"; N16="$(prep16 --redo pack)"; N16_RC=$?; want16 5 bad-pack
+  cmp -s "$P16" "$B16/good" || bad="$bad bad-pack-replaced-the-good-one"
+  [[ ! -e "$O16/prepare/pack.done" ]] || bad="$bad pack-marker-stays"
+  rm "$B16/pack"; N16="$(prep16)"; N16_RC=$?; want16 0 repack; grep -q 'step pack: done in' <<<"$N16" || bad="$bad not-packed-again"
+  # A failed check of the download is made again, and only a wrong file asks for a new download.
+  echo 1 > "$B16/verify"; N16="$(prep16 --redo hub-verify)"; N16_RC=$?; want16 5 bad-hub; grep -q 'download it again' <<<"$N16" || bad="$bad no-download-again"
+  N16="$(prep16)"; N16_RC=$?; want16 5 bad-hub-again
+  echo 125 > "$B16/verify"; N16="$(prep16)"; N16_RC=$?; want16 5 docker-failed
+  if grep -q 'download it again' <<<"$N16" || ! grep -q 'could not run (exit code 125' <<<"$N16"; then bad="$bad docker-error-blames-the-download"; fi
+  rm "$B16/verify"; N16="$(prep16)"; N16_RC=$?; want16 0 hub-ok
+  if [[ -z "$bad" ]]; then pass T16 "a failed step leaves no marker and no bad pack, and names the right reason"; else fail T16 "$bad"; fi
+
+  # --- T17: stopped during the pack, for each signal; then the leftover does not count against the disk ----------------
+  bad=""
+  for sig in INT TERM HUP; do
+    rm -f "$B16"/removed-* "$B16/started"; touch "$B16/slow"; : > "$B16/calls.log"
+    ( trap - INT TERM HUP; exec env --default-signal=INT,TERM,HUP PATH="$B16:/usr/bin:/bin" HF_HUB_CACHE="$TMP/h16" XDG_STATE_HOME="$TMP/s16" MIN_MEM_GIB=0 \
+        bash "$A16/tools/prepare-weights.sh" --checkpoint qwen4 --image dgxer:test --out "$O16" --redo pack ) > "$TMP/n17" 2>&1 &
+    pid=$!
+    for ((i = 0; i < 100; i++)); do [[ ! -e "$B16/started" ]] || break; sleep 0.1; done
+    t0=$SECONDS; kill -"$sig" "$pid"; wait "$pid"; rc=$?
+    case "$sig" in INT) w=130 ;; TERM) w=143 ;; HUP) w=129 ;; esac
+    (( rc == w && SECONDS - t0 < 10 )) || bad="$bad $sig:exit=$rc,$((SECONDS - t0))s"
+    grep -qx 'docker rm -f c16' "$B16/calls.log" || bad="$bad $sig:container-stays"
+    flock -n "$O16/prepare/lock" true || bad="$bad $sig:lock-held"
+    [[ -f "$P16.partial" ]] || bad="$bad $sig:no-leftover-to-test"
+  done
+  # The run needs 4 GiB and a little more. A leftover of 1 GiB on that disk is removed first.
+  rm -f "$B16/slow" "$B16/df"
+  printf '#!/usr/bin/env bash\necho Avail; if [[ -e "%s" ]]; then echo 4000000000; else echo 5000000000; fi\n' "$P16.partial" > "$B16/df"; chmod +x "$B16/df"
+  truncate -s 1000000000 "$P16.partial"
+  N16="$(prep16 --dry-run)"; N16_RC=$?; want16 0 dry; [[ -f "$P16.partial" ]] || bad="$bad dry-run-removed-it"
+  N16="$(prep16)"; N16_RC=$?; want16 0 after-stop; cmp -s "$P16" "$B16/good" || bad="$bad no-pack-after-stop"
+  if [[ -z "$bad" ]]; then pass T17 "a stopped preparation removes its container, frees the lock, and the next run makes room and goes on"; else fail T17 "$bad"; fi
+fi
+
+(( SKIPPED == 0 )) || echo "$SKIPPED tests skipped, see above; most need the Qwen4 snapshot (Q4_SNAP)"
 exit "$FAILED"

@@ -381,6 +381,8 @@ fn doctor_names_allowed_hosts_for_an_open_server_without_a_key() {
         assert!(named.len() == 1 && named[0].contains("api key") && named[0].contains("HTTP 403"), "{set:?}: {out}");
         assert!(named[0].contains("allowed_hosts = \"NAME,...\" in [serve]"), "{set:?}: {out}");
     }
+    let out = doctor(&["host=0.0.0.0", "api_key_file="]);
+    assert!(out.lines().any(|l| l.contains("api key") && l.contains("serve.api_key_file is empty (--set)")) && out.contains("check(s) failed"), "{out}");
     // With a name already set, with a key file, with a key in the settings, or for this machine only: not a word about it.
     let with_a_name = ["host=0.0.0.0", "api_key_file=unset", "allowed_hosts=spark.example,models.example"];
     for set in [&with_a_name[..], &[], &["host=0.0.0.0"], &["api_key_file=unset"], &["host=0.0.0.0", "api_key_file=unset", "api_key=k"]] {
@@ -465,13 +467,28 @@ fn start_refuses_a_missing_api_key_file_before_anything_starts() {
     assert!(err.contains("--set api_key_file=unset"), "{err}");
     assert!(!d.join("state/dgxer/run/qwen4.json").exists());
     assert!(!w.join("qwen4.serve.toml").exists());
-    // Without a key (unset, or empty) the check passes and start goes on to the next one: the serve binary.
-    for v in ["api_key_file=unset", "api_key_file="] {
+    // Without a key (unset) the check passes and start goes on to the next one: the serve binary.
+    let (_, err) = text(&run(&["--set", "api_key_file=unset"]));
+    assert!(!err.contains("API key file") && err.contains("no-bin"), "{err}");
+    // An empty value, or one that is not text, names no file: start says so and goes no further.
+    for (v, what) in [("api_key_file=", "is empty"), ("api_key_file=\"  \"", "is empty"), ("api_key_file=12345", "is a number"), ("api_key_file=true", "is true or false")] {
         let o = run(&["--set", v]);
         let (_, err) = text(&o);
         assert!(!o.status.success());
-        assert!(!err.contains("API key file"), "{v}: {err}");
-        assert!(err.contains("no-bin"), "{v}: {err}");
+        assert!(err.contains(&format!("serve.api_key_file {what}")) && err.contains("--set api_key_file=unset"), "{v}: {err}");
+        assert!(!err.contains("no-bin"), "{v}: {err}");
+    }
+    // The same in a recipe file, for start in the foreground, as the service unit runs it, and for the check of the recipe.
+    let own = d.join("config/dgxer/recipes");
+    std::fs::create_dir_all(&own).unwrap();
+    for v in ["\"\"", "12345"] {
+        std::fs::write(own.join("mine.toml"), format!("[recipe]\nname = \"mine\"\nextends = \"qwen4-nvfp4\"\n[serve]\napi_key_file = {v}\n")).unwrap();
+        for args in [&["start", "--foreground", "--recipe", "mine", "--serve-bin", "/no-bin"][..], &["start", "--dry-run", "--recipe", "mine"], &["recipe", "validate", "mine", "--no-binary"]] {
+            let o = dgxer(&d, args);
+            let (out, err) = text(&o);
+            assert!(o.status.code() == Some(1) && (out.clone() + &err).contains("serve.api_key_file is "), "{v} {args:?}: {out}{err}");
+            assert!((out.clone() + &err).contains("mine.toml"), "{v} {args:?}: names the file: {out}{err}");
+        }
     }
     // With the file present the check passes too.
     std::fs::create_dir_all(key.parent().unwrap()).unwrap();
@@ -776,6 +793,63 @@ fn connect_takes_the_context_of_the_running_server() {
     assert_eq!(window(&fits).as_deref(), Some("120000"), "{:?}", text(&fits));
     for o in [&changed, &gone] {
         assert!(window(o).is_none() && text(o).0.contains("cannot tell this server's context"), "{:?}", text(o));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// One bad file in the user's recipe folder: each command that does not use it works, and says once which file it left out.
+#[test]
+fn a_bad_recipe_file_is_left_out_with_a_warning() {
+    for (file, body) in [("qwen4-nvfp4-1m-1_1M", "[recipe]\nname = \"qwen4-nvfp4-1m-1_1M\"\nextends = \"qwen4-nvfp4\"\n"), ("cut", "[recipe\n")] {
+        let d = scratch(&format!("bad-{file}"));
+        let dir = d.join("config/dgxer/recipes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{file}.toml")), body).unwrap();
+        for args in [&["recipe", "list"][..], &["recipe", "show", "qwen4-nvfp4"], &["status"], &["start", "--recipe", "qwen4-nvfp4", "--dry-run"]] {
+            let o = dgxer(&d, args);
+            let (_, err) = text(&o);
+            assert!(o.status.success(), "{args:?}: {err}");
+            assert_eq!(err.lines().filter(|l| l.starts_with("dgxer: left out ") && l.contains(&format!("{file}.toml"))).count(), 1, "{args:?}: {err}");
+            assert_eq!(err.matches(&format!("{file}.toml")).count(), 1, "{args:?}: {err}");
+        }
+        for args in [&["recipe", "show", file][..], &["start", "--recipe", file, "--dry-run"], &["recipe", "validate", "--no-binary"]] {
+            let o = dgxer(&d, args);
+            let (out, err) = text(&o);
+            assert!(!o.status.success() && format!("{out}{err}").contains(&format!("{file}.toml")), "{args:?}: {out}{err}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    // Named like a built-in recipe: no silent fall back to it.
+    let d = scratch("bad-builtin");
+    let dir = d.join("config/dgxer/recipes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("qwen38.toml"), "[serve").unwrap();
+    let o = dgxer(&d, &["start", "--recipe", "qwen38", "--dry-run"]);
+    assert!(!o.status.success() && text(&o).1.contains("qwen38.toml"), "{}", text(&o).1);
+    assert!(dgxer(&d, &["start", "--recipe", "qwen4", "--dry-run"]).status.success());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A serve binary that only prints its memory need or its settings is no server; one without such an option is. Both are
+/// copies of `bash` with the server's name, waiting for their input to end.
+#[test]
+fn a_serve_binary_that_only_answers_is_not_a_running_server() {
+    let d = scratch("answers");
+    let bin = d.join("dgx-serve-cuda");
+    assert!(Command::new("cp").arg("/bin/bash").arg(&bin).status().unwrap().success());
+    let run = |arg: &str| Command::new(&bin).args(["-c", "read x; exit 0", "dgx-serve-cuda", "--config", "/c", arg]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    let mut all: Vec<_> = ["--check-memory", "--print-config", "--settings-json", "--port"].iter().map(|a| (*a, run(a))).collect();
+    for (_, c) in &all {
+        while std::fs::read_link(format!("/proc/{}/exe", c.id())).ok().as_deref() != Some(bin.as_path()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let seen = dgx_cli::native::running_servers();
+    for (arg, c) in &mut all {
+        let found = seen.iter().any(|(p, _)| *p == c.id());
+        let _ = c.kill();
+        let _ = c.wait();
+        assert_eq!(found, *arg == "--port", "{arg}: {seen:?}");
     }
     let _ = std::fs::remove_dir_all(&d);
 }

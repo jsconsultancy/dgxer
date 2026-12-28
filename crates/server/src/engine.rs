@@ -115,11 +115,13 @@ pub struct RequestHandle {
     done: bool,
     /// Prompt tokens the engine's prefix cache served (see [`Self::with_cached_tokens`]).
     cached: Option<Arc<AtomicUsize>>,
+    /// The prompt's length in tokens (see [`Self::with_prompt_tokens`]).
+    prompt: usize,
 }
 
 impl RequestHandle {
     pub fn new(id: RequestId, events: mpsc::UnboundedReceiver<EngineEvent>, engine: Arc<dyn Engine>) -> Self {
-        Self { id, events, engine, done: false, cached: None }
+        Self { id, events, engine, done: false, cached: None, prompt: 0 }
     }
 
     /// Attaches the cell in which the engine stores, when it admits the
@@ -129,6 +131,16 @@ impl RequestHandle {
     pub fn with_cached_tokens(mut self, cell: Arc<AtomicUsize>) -> Self {
         self.cached = Some(cell);
         self
+    }
+
+    /// Notes the prompt's length, for the counter beside [`Self::cached_tokens`].
+    pub fn with_prompt_tokens(mut self, n: usize) -> Self {
+        self.prompt = n;
+        self
+    }
+
+    pub fn prompt_tokens(&self) -> usize {
+        self.prompt
     }
 
     /// Prompt tokens served from the prefix cache (the usage objects'

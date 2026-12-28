@@ -19,6 +19,8 @@ minijinja-contrib = { version = "=3.0.1", features = ["pycompat"] }
 llguidance = { version = "=1.9.1", default-features = false, features = ["lark"] }
 toktrie = "=1.9.1"
 regex = "1"
+# Options of a connection (net.rs); the version and features that tokio uses.
+socket2 = { version = "=0.6.5", features = ["all"] }
 # Image data: URIs (vision input); the version already in Cargo.lock.
 base64 = "=0.13.1"
 # Pixel decoding (pixels.rs): pure Rust decoders, one per accepted format.

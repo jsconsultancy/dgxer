@@ -392,7 +392,7 @@ fetch_source() {
 		return 0
 	fi
 	run mkdir -p "$VDIR"
-	run rm -rf "$src" "$src.tmp"
+	run rm -rf "$src.tmp"
 	[ "$DRY_RUN" = 1 ] || CLEAN=$src.tmp
 	run git clone --quiet --depth 1 --branch "$VERSION" "$REPO_URL" "$src.tmp"
 	if [ "$DRY_RUN" = 1 ]; then
@@ -402,6 +402,17 @@ fetch_source() {
 		if [ "$head" != "$SHA" ]; then
 			die "the clone of $VERSION is at $head, not the pinned $SHA; removed it"
 		fi
+	fi
+	# The tree that this version runs with stays until the new one is here. It can hold somebody's changes.
+	if [ -e "$src" ]; then
+		old=$src.old
+		n=2
+		while [ -e "$old" ]; do
+			old=$src.old-$n
+			n=$((n + 1))
+		done
+		run mv "$src" "$old"
+		say "source: the earlier tree is kept as $old"
 	fi
 	run mv "$src.tmp" "$src"
 	CLEAN=
@@ -854,7 +865,15 @@ do_uninstall() {
 		"$SHARE"/*) run rm -f "$f" ;;
 		esac
 	done
-	run rm -rf "$SHARE"
+	# Only what this installer made: a folder with weights can lie in here too.
+	others=$(find "$SHARE" -mindepth 1 -maxdepth 1 ! -name versions ! -name current ! -name previous ! -name .current.tmp ! -name .previous.tmp)
+	if [ -z "$others" ]; then
+		run rm -rf "$SHARE"
+	else
+		run rm -rf "$SHARE/versions" "$SHARE/current" "$SHARE/previous" "$SHARE/.current.tmp" "$SHARE/.previous.tmp"
+		say "$SHARE stays: it holds what this installer did not make. Delete it when you no longer need it:"
+		say "$others"
+	fi
 	if [ -n "$images" ]; then
 		say "These container images stay; docker image ls --digests ${images%%@*} shows their names, and docker image rm removes them:"
 		say "$images"

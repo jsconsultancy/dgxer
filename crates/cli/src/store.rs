@@ -89,7 +89,8 @@ fn toml_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("reading {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        // An editor's lock or swap file is no recipe.
+        .filter(|p| p.extension().is_some_and(|x| x == "toml") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
         .collect();
     paths.sort();
     Ok(paths)
@@ -103,10 +104,22 @@ pub struct Entry {
     pub shadows_builtin: bool,
 }
 
+/// A file in the user's recipe directory that is no recipe: it cannot be read, does not parse, or has another name.
+#[derive(Debug, Clone)]
+pub struct Bad {
+    /// The recipe that the file is named after.
+    pub name: String,
+    pub path: PathBuf,
+    /// What is wrong; it names the file.
+    pub why: String,
+}
+
 /// Every recipe that can be named: built-ins first, then user recipes, which replace a built-in of the same name.
 #[derive(Debug, Clone)]
 pub struct Store {
     pub entries: Vec<Entry>,
+    /// The user's files that are no recipe. They stop only a command that names one of them, or a recipe that extends it.
+    pub bad: Vec<Bad>,
     pub names: Names,
 }
 
@@ -122,8 +135,9 @@ fn to_key(f: &mut RecipeFile) {
 }
 
 impl Store {
-    /// Loads the built-ins and the recipes in `user` (a missing directory holds none). Every `*.toml` file there
-    /// must parse and be named after its recipe.
+    /// Loads the built-ins and the recipes in `user` (a missing directory holds none). A `*.toml` file there that does not
+    /// parse or is not named after its recipe goes into [`bad`](Self::bad), and a built-in of its name goes with it: that
+    /// name means the user's file.
     pub fn load(user: Option<&Path>) -> Result<Store> {
         let builtin: Vec<(String, String)> = BUILTIN.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();
         Self::load_with(&builtin, user)
@@ -145,6 +159,7 @@ impl Store {
 
     fn load_with(builtin: &[(String, String)], user: Option<&Path>) -> Result<Store> {
         let mut entries: Vec<Entry> = Vec::new();
+        let mut bad: Vec<Bad> = Vec::new();
         for (name, text) in builtin {
             let mut f = RecipeFile::parse(text, "built-in", Some(name))?;
             to_key(&mut f);
@@ -155,8 +170,15 @@ impl Store {
         {
             for p in toml_files(dir)? {
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-                let f = RecipeFile::parse(&text, &p.display().to_string(), Some(&stem))?;
+                let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()));
+                let f = match text.and_then(|t| RecipeFile::parse(&t, &p.display().to_string(), Some(&stem))) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        entries.retain(|e| e.file.name != stem);
+                        bad.push(Bad { name: stem, path: p, why: format!("{e:#}").trim().to_string() });
+                        continue;
+                    }
+                };
                 if let Some(i) = entries.iter().position(|e| e.file.name == f.name) {
                     entries[i] = Entry { file: f, shadows_builtin: true };
                 } else {
@@ -164,7 +186,20 @@ impl Store {
                 }
             }
         }
-        Ok(Store { entries, names: Names::load(user) })
+        Ok(Store { entries, bad, names: Names::load(user) })
+    }
+
+    /// The user's file of this name, when it is no recipe.
+    pub fn bad(&self, name: &str) -> Option<&Bad> {
+        let key = self.names.key(name);
+        self.bad.iter().find(|b| b.name == name || self.names.key(&b.name) == key)
+    }
+
+    fn check_bad(&self, name: &str) -> Result<()> {
+        match self.bad(name) {
+            Some(b) => bail!("{}", b.why),
+            None => Ok(()),
+        }
     }
 
     /// The recipe that a user calls `name`.
@@ -182,6 +217,7 @@ impl Store {
 
     /// Resolves recipe `name`: follows `extends` to the root, then merges root first.
     pub fn resolve(&self, name: &str) -> Result<Resolved> {
+        self.check_bad(name)?;
         let first = self.find(name).ok_or_else(|| anyhow!("no recipe named {name} (dgxer recipe list shows them)"))?;
         self.resolve_file(first)
     }
@@ -197,6 +233,7 @@ impl Store {
                 let names: Vec<&str> = chain.iter().rev().map(|f| f.name.as_str()).collect();
                 bail!("recipe {}: extends cycle: {} -> {parent}", file.name, names.join(" -> "));
             }
+            self.check_bad(parent).with_context(|| format!("recipe {}: extends {parent}", cur.name))?;
             cur = self.find(parent).ok_or_else(|| anyhow!("recipe {}: extends {parent}, which does not exist", cur.name))?;
             chain.push(cur);
         }
@@ -404,12 +441,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A bad file stops the commands that name it, or a recipe that extends it, and no other.
+    #[test]
+    fn a_bad_file_stops_only_what_uses_it() {
+        let d = scratch("bad-files");
+        std::fs::write(d.join("qwen4-1_1M.toml"), "[recipe]\nname = \"qwen4-1_1M\"\n").unwrap();
+        std::fs::write(d.join("cut.toml"), "[recipe\nname").unwrap();
+        std::fs::write(d.join("other.toml"), "[recipe]\nname = \"else\"\nextends = \"qwen4\"\n").unwrap();
+        std::fs::write(d.join("latin.toml"), b"[recipe]\nname = \"\xe4\"\n").unwrap();
+        std::fs::write(d.join("child.toml"), "[recipe]\nname = \"child\"\nextends = \"cut\"\n").unwrap();
+        std::fs::write(d.join("good.toml"), "[recipe]\nname = \"good\"\nextends = \"qwen4\"\n").unwrap();
+        // An editor's lock and swap files are no recipes, whatever they hold.
+        std::os::unix::fs::symlink("u@h.1", d.join(".#good.toml")).unwrap();
+        let s = Store::load(Some(&d)).unwrap();
+        assert_eq!(s.bad.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["cut", "latin", "other", "qwen4-1_1M"]);
+        for n in ["good", "qwen4", "qwen4-nvfp4", "qwen38"] {
+            s.resolve(n).unwrap();
+        }
+        for (n, file) in [("cut", "cut.toml"), ("latin", "latin.toml"), ("other", "other.toml"), ("qwen4-1_1M", "qwen4-1_1M.toml"), ("child", "cut.toml")] {
+            let e = format!("{:#}", s.resolve(n).unwrap_err());
+            assert!(e.contains(file) && !e.contains("no recipe named"), "{n}: {e}");
+        }
+        assert!(format!("{:#}", s.resolve("child").unwrap_err()).contains("extends cut"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A user's file named like a built-in recipe means that name, under each of its names, also when it is bad.
+    #[test]
+    fn a_bad_file_with_a_builtins_name_does_not_fall_back() {
+        for file in ["qwen4", "qwen4-nvfp4"] {
+            let d = scratch("bad-builtin");
+            std::fs::write(d.join(format!("{file}.toml")), "[serve").unwrap();
+            let s = Store::load(Some(&d)).unwrap();
+            for n in ["qwen4", "qwen4-nvfp4"] {
+                // A file with the new name is a recipe of its own; the built-in keeps its old name.
+                if file == "qwen4-nvfp4" && n == "qwen4" {
+                    s.resolve(n).unwrap();
+                    continue;
+                }
+                let e = format!("{:#}", s.resolve(n).unwrap_err());
+                assert!(e.contains(&format!("{file}.toml")), "{file}, {n}: {e}");
+            }
+            s.resolve("qwen38").unwrap();
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
     /// `dgxer stop` reads no recipe, so the names work beside a file that does not parse.
     #[test]
     fn names_need_no_readable_recipe() {
         let d = scratch("broken");
         std::fs::write(d.join("broken.toml"), "[recipe").unwrap();
-        assert!(Store::load(Some(&d)).is_err());
+        assert!(Store::load(Some(&d)).unwrap().resolve("broken").is_err());
         let n = Names::load(Some(&d));
         assert_eq!((n.key("qwen4-nvfp4"), n.key("qwen4"), n.key("other")), ("qwen4", "qwen4", "other"));
         assert_eq!((n.shown("qwen4"), n.shown("qwen4-nvfp4"), n.shown("qwen38-nvfp4")), ("qwen4-nvfp4", "qwen4-nvfp4", "qwen38-nvfp4"));

@@ -97,7 +97,7 @@ fn main() -> anyhow::Result<()> {
         let state = dgx_server::app_state_with_files(&ckpt, files, engine, &model, max_len, vision)?;
         let auth = if api_key.is_some() { "API key required" } else { "no API key" };
         let app = dgx_server::auth::guard(dgx_server::api::router(state), api_key, hosts);
-        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+        let listener = dgx_server::net::listen(&host, port).await?;
         eprintln!("dgx-serve: http://{host}:{port} model {model} engine mock-{mock} ({auth})");
         axum::serve(listener, app).await?;
         anyhow::Ok(())

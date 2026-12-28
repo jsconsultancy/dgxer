@@ -316,7 +316,7 @@ fn main() -> anyhow::Result<()> {
         }
         let auth = if api_key.is_some() { "API key required" } else { "no API key" };
         let app = dgx_server::auth::guard(dgx_server::api::router(state), api_key, hosts);
-        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+        let listener = dgx_server::net::listen(&host, port).await?;
         eprintln!("dgx-serve-cuda: http://{host}:{port} model {model} engine {desc} ({auth})");
         axum::serve(listener, app).await?;
         anyhow::Ok(())

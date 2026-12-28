@@ -210,6 +210,9 @@ fn flow(a: &SetupArgs, ui: &mut Ui, env: Env) -> Step<()> {
 
     let fixed = machine(a, ui, &me, &record, terminal)?;
     let store = Store::load(user_dir().as_deref())?;
+    for b in &store.bad {
+        ui.item("  left out ", Tone::Warn, &b.why);
+    }
     let mut answers = Answers::default();
     let (chosen, plan) = loop {
         let mut chosen = choose(a, ui, &me, &store, &mut answers)?;
@@ -464,6 +467,7 @@ fn tree_bytes(d: &Path) -> u64 {
 
 fn candidate(me: &Me, r: Resolved) -> Result<Candidate> {
     r.check_cross()?;
+    r.check_key_file()?;
     let ctx = Context { repo: me.files.clone(), env: me.env, serve_bin: None, look: &plan::look_at };
     let out = plan::out_dir(&r, &ctx)?;
     let we = std::fs::read_to_string(out.join("weights.env")).ok().and_then(|t| plan::parse_weights_env(&t).ok()).unwrap_or_default();
@@ -541,14 +545,16 @@ fn in_gib(b: u64) -> f64 {
 }
 
 /// One row of the list, without its number. With it, at most 80 columns.
-fn row(c: &Candidate) -> String {
+/// In a narrower window the model comes last, so that a cut leaves the sizes.
+fn row(c: &Candidate, narrow: bool) -> String {
     let mut model = c.ck.repo.rsplit('/').next().unwrap_or("").to_string();
     if c.r.get("serve", "max_model_len").and_then(|v| v.as_integer()).is_some_and(|l| l >= 1 << 20) {
         model.push_str(", 1M context");
     }
     let dl = if c.download == 0 { "here".into() } else { gib(c.download) };
     let prep = if c.prepared { "ready".into() } else { format!("{:.0} GiB", in_gib(c.prepare).ceil()) };
-    format!("{:<15} {:<33} {dl:>10}  {prep:>8}", term::plain(c.shown(), 15), term::plain(&model, 33))
+    let (name, model) = (term::plain(c.shown(), 15), term::plain(&model, 33));
+    if narrow { format!("{name:<15} {dl:>8}  {prep:>8}  {model}") } else { format!("{name:<15} {model:<33} {dl:>10}  {prep:>8}") }
 }
 
 /// The row's sentence, for the list that shows one at a time.
@@ -580,7 +586,7 @@ fn choose(a: &SetupArgs, ui: &mut Ui, me: &Me, store: &Store, answers: &mut Answ
     let own = store.entries.iter().filter(|e| e.file.from != "built-in").map(|e| e.file.name.clone());
     let names: Vec<String> = OFFERED.iter().map(|s| s.to_string()).chain(own.filter(|n| !OFFERED.contains(&n.as_str()))).collect();
     let mut v = Vec::new();
-    for n in &names {
+    for n in names.iter().filter(|n| store.bad(n).is_none()) {
         match store.resolve(n).and_then(|r| candidate(me, r)) {
             Ok(c) => v.push(c),
             Err(e) => ui.item("  left out ", Tone::Warn, &format!("{}: {e:#}", store.names.shown(n))),
@@ -589,8 +595,10 @@ fn choose(a: &SetupArgs, ui: &mut Ui, me: &Me, store: &Store, answers: &mut Answ
     let open: Vec<usize> = (0..v.len()).filter(|i| v[*i].closed.is_none()).collect();
     let last: Vec<usize> = last_choice(me).iter().filter_map(|n| v.iter().position(|c| c.name() == n)).filter(|i| open.contains(i)).collect();
     let default = if last.is_empty() { open.first().copied().into_iter().collect() } else { last };
-    let rows: Vec<Row> = v.iter().map(|c| Row { name: c.shown().to_string(), text: row(c), hint: hint(c), closed: c.closed.clone() }).collect();
-    ui.list(&format!("{:<15} {:<33} {:>10}  {:>8}", "Recipe", "Checkpoint", "Download", "Prepared"), &rows, &default);
+    let narrow = ui.width() < 80;
+    let rows: Vec<Row> = v.iter().map(|c| Row { name: c.shown().to_string(), text: row(c, narrow), hint: hint(c), closed: c.closed.clone() }).collect();
+    let head = if narrow { format!("{:<15} {:>8}  {:>8}  {}", "Recipe", "Download", "Prepared", "Checkpoint") } else { format!("{:<15} {:<33} {:>10}  {:>8}", "Recipe", "Checkpoint", "Download", "Prepared") };
+    ui.list(&head, &rows, &default);
     ui.blank();
     let free = native::free_bytes(&native::hub_cache(me.env)).map(|b| format!("{:.0} GiB of disk are free. ", in_gib(b).floor())).unwrap_or_default();
     let fit = if open.len() == v.len() { "Each of them fits. " } else { "" };
@@ -758,8 +766,8 @@ fn servers(a: &SetupArgs, ui: &mut Ui, me: &Me, chosen: &[Candidate], p: &mut Pl
     }
     let others = native::unrecorded(&native::running_servers(), &recs);
     if !others.is_empty() {
-        let l = others.iter().map(|(pid, _)| pid.to_string()).collect::<Vec<_>>().join(", ");
-        ui.item("  must     ", Tone::Bad, &format!("a dgxer server runs that dgxer start did not start (pid {l}). Two do not fit into the memory: stop it first."));
+        let l = others.iter().map(|(pid, exe)| format!("pid {pid}, {exe}")).collect::<Vec<_>>().join("; ");
+        ui.item("  must     ", Tone::Bad, &format!("a dgxer server runs that dgxer start did not start: {l}. Two do not fit into the memory: stop it first."));
         return Err(End::Must);
     }
     if !packs && p.start.is_some_and(|i| recs.len() == 1 && recs[0].recipe == chosen[i].name() && native::liveness(&recs[0]) == Liveness::Running) {
@@ -1421,11 +1429,14 @@ mod tests {
     #[test]
     fn every_row_of_the_list_fits_80_columns() {
         for n in OFFERED {
-            let l = term::numbered(10, true, &row(&some(n, 124 << 30, 206 << 30, "/", "/")));
+            let l = term::numbered(10, true, &row(&some(n, 124 << 30, 206 << 30, "/", "/"), false));
             assert!(l.chars().count() <= 80, "{l}");
+            // At 60 columns both sizes stand before the cut.
+            let l = term::numbered(10, true, &row(&some(n, 124 << 30, 206 << 30, "/", "/"), true));
+            assert!(l.find("206 GiB").is_some_and(|i| i + 7 <= 50), "{l}");
         }
-        assert!(row(&some("qwen4-1m", 0, 0, "/", "/")).contains(", 1M context"));
-        assert!(row(&some("qwen4", 0, 0, "/", "/")).trim_end().ends_with("here     ready"));
+        assert!(row(&some("qwen4-1m", 0, 0, "/", "/"), false).contains(", 1M context"));
+        assert!(row(&some("qwen4", 0, 0, "/", "/"), false).trim_end().ends_with("here     ready"));
         for l in unattended_text() {
             assert!(l.len() <= 80);
         }

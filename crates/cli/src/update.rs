@@ -255,12 +255,17 @@ pub fn installer_args(inst: &Install, tag: &str, yes: bool, dry_run: bool) -> Ve
 pub fn compare_trees(old: &Path, new: &Path, user: Option<&Path>) -> Result<Vec<String>> {
     let a = Store::load_tree(&old.join("recipes"), user).map_err(|e| anyhow!("the old release's recipes: {e:#}"))?;
     let b = Store::load_tree(&new.join("recipes"), user).map_err(|e| anyhow!("the new release's recipes: {e:#}"))?;
-    let mut names: Vec<String> = a.entries.iter().chain(&b.entries).map(|e| e.file.name.clone()).collect();
+    let bad = a.bad.iter().chain(&b.bad).map(|b| b.name.clone());
+    let mut names: Vec<String> = a.entries.iter().chain(&b.entries).map(|e| e.file.name.clone()).chain(bad).collect();
     names.sort();
     names.dedup();
     let mut out = Vec::new();
     for n in names {
         let shown = b.names.shown(&n);
+        if let Some(bad) = b.bad(&n).or(a.bad(&n)) {
+            out.push(format!("{shown}: could not compare ({})", bad.why));
+            continue;
+        }
         match (a.find(&n).is_some(), b.find(&n).is_some()) {
             (false, true) => out.push(format!("{shown}: new in this release")),
             (true, false) => out.push(format!("{shown}: gone in this release")),

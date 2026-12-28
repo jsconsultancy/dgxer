@@ -183,6 +183,10 @@ pub struct AppState {
     pub vision: Option<VisionTemplate>,
     pub prompt_tokens_total: AtomicU64,
     pub generation_tokens_total: AtomicU64,
+    /// The prompt tokens and the cached prompt tokens of the requests that the engine admitted and that ended here: the
+    /// sums of the usage objects' `prompt_tokens` and `cached_tokens`.
+    pub cache_queries_total: AtomicU64,
+    pub cache_hits_total: AtomicU64,
     pub requests_total: AtomicU64,
     /// The tokenizer's id limit (max id + 1): a client-sent token id at or above it is a 400. dgx-serve-cuda sets it
     /// from the tokenizer; tests and tools use `dgx_engine::VOCAB`-sized values (no padding) via [`DEFAULT_REAL_VOCAB`].
@@ -588,6 +592,10 @@ async fn metrics(State(st): State<Arc<AppState>>) -> String {
          vllm:num_requests_waiting{{model_name=\"{m}\"}} {}\n\
          # TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total{{model_name=\"{m}\"}} {}\n\
          # TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total{{model_name=\"{m}\"}} {}\n\
+         # HELP vllm:prefix_cache_queries_total Prompt tokens looked up in the prefix cache.\n# TYPE vllm:prefix_cache_queries_total counter\n\
+         vllm:prefix_cache_queries_total{{model_name=\"{m}\"}} {}\n\
+         # HELP vllm:prefix_cache_hits_total Prompt tokens that the prefix cache served.\n# TYPE vllm:prefix_cache_hits_total counter\n\
+         vllm:prefix_cache_hits_total{{model_name=\"{m}\"}} {}\n\
          # TYPE dgx:requests_total counter\ndgx:requests_total{{model_name=\"{m}\"}} {}\n\
          # HELP dgx_logprob_nonfinite_total Logprobs that were NaN or +inf (a bug; reported as -9999.0). -inf is not counted.\n# TYPE dgx_logprob_nonfinite_total counter\n\
          dgx_logprob_nonfinite_total {}\n",
@@ -595,6 +603,8 @@ async fn metrics(State(st): State<Arc<AppState>>) -> String {
         st.engine.waiting(),
         st.prompt_tokens_total.load(Ordering::Relaxed),
         st.generation_tokens_total.load(Ordering::Relaxed),
+        st.cache_queries_total.load(Ordering::Relaxed),
+        st.cache_hits_total.load(Ordering::Relaxed),
         st.requests_total.load(Ordering::Relaxed),
         LOGPROB_NONFINITE_TOTAL.load(Ordering::Relaxed),
     ) + &kv_wait_metrics(st.engine.kv_wait())
@@ -2039,6 +2049,10 @@ async fn drive_inner(
         }
     }
     out.cached_tokens = handle.cached_tokens();
+    if !out.unavailable {
+        st.cache_queries_total.fetch_add(handle.prompt_tokens() as u64, Ordering::Relaxed);
+        st.cache_hits_total.fetch_add(out.cached_tokens as u64, Ordering::Relaxed);
+    }
     if let Some(line) = report_nonfinite_logprobs(request_id, bad_lp) {
         eprintln!("{line}");
     }
@@ -2197,7 +2211,8 @@ pub(crate) fn submit_chat(
         .engine
         .clone()
         .submit(GenerateRequest { prompt: prep.prompt.clone(), params, grammar, pictures })
-        .map_err(ApiError::submit)?;
+        .map_err(ApiError::submit)?
+        .with_prompt_tokens(prep.prompt.len());
     Ok(ChatRun { prep, handle, stops, opt, want_lp, min_tokens })
 }
 
@@ -2525,7 +2540,7 @@ async fn completions(State(st): State<Arc<AppState>>, JsonRaw(body, _): JsonRaw)
     let include_usage = body.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(false);
     let prompt_len = prompt.len();
     st.prompt_tokens_total.fetch_add(prompt_len as u64, Ordering::Relaxed);
-    let handle = st.engine.clone().submit(GenerateRequest { prompt, params, grammar, pictures: Vec::new() }).map_err(ApiError::submit)?;
+    let handle = st.engine.clone().submit(GenerateRequest { prompt, params, grammar, pictures: Vec::new() }).map_err(ApiError::submit)?.with_prompt_tokens(prompt_len);
     let id = format!("cmpl-{}", random_hex());
     let created = now();
     let model = st.cfg.model_name.clone();

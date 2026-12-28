@@ -17,11 +17,22 @@ use std::time::{Duration, Instant};
 
 const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
+/// A case that tests nothing here says so, also in the file that tools/check-recipes.sh names and prints: cargo hides the
+/// output of a test that passes.
+fn skipped(why: &str) {
+    let test = std::thread::current().name().unwrap_or("?").to_string();
+    eprintln!("SKIPPED: {why}");
+    if let Some(p) = std::env::var_os("DGXER_TEST_SKIPS") {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
+        writeln!(f, "{test}: {why}").unwrap();
+    }
+}
+
 /// Setup reads the real memory size. On a machine where it would stop there, a case says so and tests nothing.
 fn big_machine() -> bool {
     let kib: u64 = std::fs::read_to_string("/proc/meminfo").unwrap_or_default().lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse().ok()).unwrap_or(0);
     if kib < 100 << 20 {
-        eprintln!("SKIPPED: this machine has less than 100 GiB of memory");
+        skipped("this machine has less than 100 GiB of memory");
         return false;
     }
     true
@@ -33,7 +44,7 @@ fn machine_fits() -> bool {
         return false;
     }
     if !native::running_servers().is_empty() {
-        eprintln!("SKIPPED: a dgxer server runs on this machine");
+        skipped("a dgxer server runs on this machine");
         return false;
     }
     true
@@ -342,9 +353,12 @@ fn lists_with_arrow_keys_lead_to_the_summary_on_every_terminal() {
         assert_eq!(rc, 4, "{name}:\n{s}");
         i.untouched(&s);
         let plain = stripped(&s);
-        for want in ["  Hardware\n", "  Software\n", "  Memory\n", "  Speed settings\n", "Recipe          Checkpoint", "Nothing has been changed yet.", "ready on port", "Stopped at your answer."] {
+        for want in ["  Hardware\n", "  Software\n", "  Memory\n", "  Speed settings\n", if columns < 80 { "Recipe          Download  Prepared  Checkpoint" } else { "Recipe          Checkpoint" }, "Nothing has been changed yet.", "ready on port", "Stopped at your answer."] {
             assert!(plain.contains(want), "{name}: no '{want}':\n{plain}");
         }
+        // The recipe's sizes: nothing to download, and prepared.
+        let row = plain.lines().find(|l| l.contains(" ready ") && l.contains(" here ")).unwrap_or_else(|| panic!("{name}: no row with both sizes:\n{plain}"));
+        assert_eq!(row.find(" here ") < row.find("Qwen4-35B-A"), columns < 80, "{name}: {row}");
         assert_eq!(s.is_ascii(), name == "ascii", "{name}:\n{s}");
         if name == "lists-nocolor" {
             for (at, _) in s.match_indices("\x1b[") {
@@ -638,7 +652,7 @@ fn the_summary_says_how_to_add_a_host_name_to_an_open_server_without_a_key() {
         assert!(o.status.success() && s.contains("This will happen"), "{s}");
         s
     };
-    let open = "host = \"0.0.0.0\"\napi_key_file = \"\"\n";
+    let open = "host = \"0.0.0.0\"\napi_key_file = \"unset\"\n";
     for more in ["", "allowed_hosts = \"\"\n"] {
         let s = summary(&format!("{open}{more}"));
         let named: Vec<&str> = s.lines().filter(|l| l.contains("allowed_hosts")).collect();
@@ -648,7 +662,7 @@ fn the_summary_says_how_to_add_a_host_name_to_an_open_server_without_a_key() {
     // With a name already set, with a key file, with a key in the settings, or for this machine only: not a word about it.
     let with_a_name = format!("{open}allowed_hosts = \"spark.example,models.example\"\n");
     let with_a_key = format!("{open}api_key = \"k\"\n");
-    for serve in [with_a_name.as_str(), &with_a_key, "", "host = \"0.0.0.0\"\n", "api_key_file = \"\"\n"] {
+    for serve in [with_a_name.as_str(), &with_a_key, "", "host = \"0.0.0.0\"\n", "api_key_file = \"unset\"\n"] {
         let s = summary(serve);
         assert!(!s.contains("allowed_hosts"), "{serve:?}: {s}");
     }

@@ -4,6 +4,26 @@ What changed for the people who run dgxer, newest first. The full notes of a rel
 [release page](https://github.com/salient-data/dgxer/releases). Prepared weights stay valid across releases unless an entry
 says otherwise.
 
+## v1.12.1
+
+This release has security fixes, so please update. Restart running servers after the update: `dgxer update --restart`.
+
+- **Changed: `dgxer start` refuses an empty `api_key_file`.** For a server without a key, write `api_key_file = "unset"`. Change
+  your own recipes before you update, otherwise the server stays down after the restart until you do.
+- **Changed: in a container install, `dgxer start` stops when `DGX_API_KEY`, `DGX_API_KEY_FILE` or `DGX_HOST` differs from the
+  recipe,** and names the setting to use. It lists the other `DGX_` variables of your shell that the server does not read.
+- **New in `GET /metrics`:** `vllm:prefix_cache_queries_total` and `vllm:prefix_cache_hits_total`, the prompt tokens of the finished
+  requests and how many of them came from the prefix cache.
+- **A client whose network is gone for 300 seconds loses its connection, and its request ends.** Before, such a request could go on
+  to its end. A client that waits for its answer keeps its connection. One that stops reading for 300 seconds can lose it, once the
+  connection's buffers are full.
+- Each token goes out at once, without waiting for the client to confirm the one before.
+- A bad file in your recipe folder no longer stops the commands that do not need it. They name it in a warning.
+- Fixed: a server start in a container shows the server's own error when it ends early, and `dgxer setup` no longer takes a program
+  that only prints its memory need for a running server.
+- Fixed: preparing weights again after a stopped or failed run, and what the installer keeps when a new download of the source fails
+  or dgxer is uninstalled.
+
 ## v1.12
 
 - **Faster follow-ups when several sessions share a beginning,** for example eight sessions of one coding agent with the same system

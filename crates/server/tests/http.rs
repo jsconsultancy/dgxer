@@ -1587,3 +1587,52 @@ async fn malformed_tool_input_is_a_400() {
     let (s, r) = post(&f.app, "/v1/messages", bad).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{r}");
 }
+
+/// The counters of the prefix cache are the sums of what the answers' usage said, on every route, streamed or not.
+#[tokio::test]
+async fn metrics_count_the_prompt_tokens_that_the_cache_served() {
+    let Some(f) = fixture_script("hello") else { return eprintln!("no checkpoint; skipped") };
+    let counters = |text: &str| {
+        ["queries", "hits"].map(|n| text.lines().find_map(|l| l.strip_prefix(&format!("vllm:prefix_cache_{n}_total{{"))?.rsplit(' ').next()?.parse::<u64>().ok()).unwrap_or_else(|| panic!("no {n}: {text}")))
+    };
+    let text = metrics_text(&f.app).await;
+    assert_eq!(counters(&text), [0, 0]);
+    let (mut asked, mut served) = (0, 0);
+    for cached in [0u64, 5] {
+        f.engine.set_cached_tokens(cached as usize);
+        let msgs = user("one two three four five six seven");
+        for (route, body) in [
+            ("/v1/chat/completions", json!({"messages": msgs, "max_tokens": 8})),
+            ("/v1/completions", json!({"prompt": "one two three four five six seven eight", "max_tokens": 8})),
+            ("/v1/messages", json!({"model": "m", "messages": msgs, "max_tokens": 8})),
+            ("/v1/responses", json!({"input": "one two three four five six seven", "max_output_tokens": 8})),
+        ] {
+            let (s, r) = post(&f.app, route, body).await;
+            assert_eq!(s, StatusCode::OK, "{route}: {r}");
+            let u = &r["usage"];
+            let n = |v: &Value| v.as_u64().unwrap_or(0);
+            let hit = n(&u["prompt_tokens_details"]["cached_tokens"]) + n(&u["input_tokens_details"]["cached_tokens"]) + n(&u["cache_read_input_tokens"]);
+            assert_eq!(hit, cached, "{route}: {u}");
+            // Anthropic's input_tokens leaves out the tokens that the cache served.
+            asked += n(&u["prompt_tokens"]) + n(&u["input_tokens"]) + n(&u["cache_read_input_tokens"]);
+            served += hit;
+        }
+        let w = whole_reply(&f.app, json!({"messages": msgs, "max_tokens": 8}), true).await;
+        assert_eq!(w.finish, "stop");
+        let (s, r) = post(&f.app, "/v1/chat/completions", json!({"messages": msgs, "max_tokens": 8})).await;
+        assert_eq!(s, StatusCode::OK);
+        // The streamed request had the same prompt as this one.
+        asked += 2 * r["usage"]["prompt_tokens"].as_u64().unwrap();
+        served += 2 * cached;
+    }
+    // A request that is refused counts nowhere.
+    let (s, _) = post(&f.app, "/v1/chat/completions", json!({"messages": []})).await;
+    assert_ne!(s, StatusCode::OK);
+    let text = metrics_text(&f.app).await;
+    assert_eq!(counters(&text), [asked, served]);
+}
+
+async fn metrics_text(app: &axum::Router) -> String {
+    let resp = app.clone().oneshot(Request::get("/metrics").body(Body::empty()).unwrap()).await.unwrap();
+    String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+}

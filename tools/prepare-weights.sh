@@ -284,8 +284,11 @@ else P_HUB="/hub/snapshots/$REV" P_OUT=/out P_TOOLS=/opt/dgxer/tools; fi
 C_DEC="$P_OUT/$DEC_REPO_NAME/snapshots/$REV"
 # What the ple and pack steps read: the decoded snapshot (fp4local), or the Hub snapshot itself (the others).
 C_CKPT="$C_DEC"; has_step decode || C_CKPT="$P_HUB"
-# One step at a time (the lock below), so one container name: `docker rm -f dgxer-prep` stops a step.
-RUN=(docker run --rm --name dgxer-prep --user "$(id -u):$(id -g)" -e HOME=/tmp "${HUB_MOUNT[@]}" -v "$OUT:/out")
+# One step at a time (the lock below), so one container name: `docker rm -f dgxer-prep` stops a step. --init: docker's
+# init is PID 1 and forwards a signal; the kernel drops an unhandled one for a PID 1. CID names the container that this
+# run started, so that an interrupted run removes that one and no other run's.
+CID="$ST/container"
+RUN=(docker run --rm --init --name dgxer-prep --cidfile "$CID" --user "$(id -u):$(id -g)" -e HOME=/tmp "${HUB_MOUNT[@]}" -v "$OUT:/out")
 # step_py SCRIPT ARGS: a prep script, in the prep image or (--native) with the host's python3. No GPU either way.
 # -B: no __pycache__ in the installed tools directory. Not -I: the host's NumPy may be in the user's site-packages.
 step_py() {
@@ -308,9 +311,38 @@ dgxw_bytes() { local w; w=$(msize packed "$DGXW"); [[ "$w" == - ]] && w=$DGXW_ES
 # --- logging and step bookkeeping --------------------------------------------------------------------------------
 log() { local m="== $* $(date -Iseconds)"; echo "$m"; (( DRY )) || echo "$m" >> "$ST/prepare-weights.log"; }
 show() { printf '   '; printf '%q ' "$@"; echo; }
-run() { show "$@"; (( DRY )) && return 0; "$@" 2>&1 | tee -a "$ST/prepare-weights.log"; return "${PIPESTATUS[0]}"; }
+STEP_PID=
+run() {
+  local rc=0
+  show "$@"; (( DRY )) && return 0
+  if [[ "$1" != docker ]]; then "$@" 2>&1 | tee -a "$ST/prepare-weights.log"; return "${PIPESTATUS[0]}"; fi
+  rm -f "$CID"
+  # In the background: bash runs a trap at once only while it waits for a job.
+  { "$@" 2>&1 | tee -a "$ST/prepare-weights.log"; exit "${PIPESTATUS[0]}"; } &
+  STEP_PID=$!
+  wait "$STEP_PID" || rc=$?
+  STEP_PID=
+  return "$rc"
+}
+# stop_step CODE: a signal ended this run, so the container of its step goes too.
+stop_step() {
+  trap '' INT TERM HUP
+  local n
+  if [[ -n "$STEP_PID" ]]; then
+    for (( n = 0; n < 60; n++ )); do
+      [[ ! -s "$CID" ]] || docker rm -f "$(cat "$CID")" >/dev/null 2>&1 || true
+      kill -0 "$STEP_PID" 2>/dev/null || break
+      sleep 0.5
+    done
+  fi
+  log "stopped; run the same command again to go on" || true
+  exit "$1"
+}
 T0=0
-begin() { T0=$(date +%s); log "step $1: start"; }
+begin() {  # A step that runs again has no result until it ends well.
+  T0=$(date +%s); log "step $1: start"
+  (( DRY )) || rm -f "$ST/$1.done"
+}
 finish() {  # finish STEP STATUS [detail]
   local t1; t1=$(date +%s)
   log "step $1: $2 in $((t1 - T0)) s${3:+ ($3)}"
@@ -385,6 +417,10 @@ else
   fi
 fi
 (( DRY )) || { mkdir -p "$ST" "$PK"; exec 9>"$ST/lock"; flock -n 9 || { echo "prepare-weights: another run holds $ST/lock" >&2; exit 2; }; }
+if (( ! DRY && ! NATIVE )); then
+  rm -f "$CID"
+  trap 'stop_step 130' INT; trap 'stop_step 143' TERM; trap 'stop_step 129' HUP
+fi
 log "prepare-weights: checkpoint $CHECKPOINT: $REPO @ $REV${REV_WHY:+ ($REV_WHY)}"
 if (( NATIVE )); then
   log "hub snapshot $HUB; out $OUT; native: dgx-weights $WEIGHTS_BIN ($IMAGE_ID)"
@@ -413,6 +449,21 @@ missing=$(mf hub | while IFS=$'\t' read -r _ p s _; do [[ "$(fsize "$HUB/$p")" =
 [[ -z "$missing" ]] || { log "the Hub snapshot is incomplete or differs from the pinned sizes:"; echo "$missing" | sed 's/^/   /'; exit 4; }
 log "hub snapshot: $(mf hub | wc -l) files at their pinned sizes, $(gib "$(mf hub | cut -f3 | sum_sizes)")"
 
+# What an interrupted step left behind goes before the disk is looked at: that step writes it from the start.
+leftover=0
+drop_partial() {  # drop_partial STEP FILE...
+  local f
+  ! is_done "$1" quiet || return 0
+  for f in "${@:2}"; do
+    [[ -f "$f" ]] || continue
+    leftover=$(( leftover + $(fsize "$f") ))
+    (( DRY )) || { log "removing $f, left by an interrupted step"; rm -f "$f"; }
+  done
+}
+if has_step decode; then drop_partial decode "$DEC"/*.partial; fi
+if has_step ple; then drop_partial ple "$PK/$ROWS.partial"; fi
+drop_partial pack "$PK/$DGXW.partial"
+
 # Disk: every output still to be written, plus 2% and 4 GiB. Decoded shards already in place count as written.
 need=0
 if has_step decode; then
@@ -424,6 +475,7 @@ is_done pack quiet || need=$(( need + $(dgxw_bytes) ))
 want=$(( need + need / 50 + (4 << 30) ))
 probe="$OUT"; while [[ ! -d "$probe" ]]; do probe="$(dirname "$probe")"; done
 avail=$(df -B1 --output=avail "$probe" | tail -1 | tr -d ' ')
+(( ! DRY )) || avail=$(( avail + leftover ))   # a real run has removed them
 if [[ "$CHECKPOINT" == fp4local ]]; then
   log "disk: $(gib "$need") still to write (all outputs: $(gib "$(mf decoded | cut -f3 | sum_sizes)") decoded + $(gib "$(msize packed "$ROWS")") rows + $(gib "$(msize packed "$DGXW")") packed); $(gib "$want") wanted with margin, $(gib "$avail") free on $probe"
 else
@@ -444,7 +496,13 @@ else
   begin hub-verify
   if step_py csf_decode.py --verify "$P_HUB" "$P_OUT/prepare/expected-hub.sha256" --jobs "$JOBS"; then
     finish hub-verify done; mark hub-verify
-  else finish hub-verify failed; log "the Hub snapshot does not match the pinned sha256 (see above); download it again"; exit 5; fi
+  else
+    rc=$?; finish hub-verify failed
+    # csf_decode.py ends with 1 for a file that differs; docker's own errors and a stopped container have other codes.
+    if (( rc == 1 )); then log "the Hub snapshot does not match the pinned sha256 (see above); download it again"
+    else log "the check of the Hub snapshot could not run (exit code $rc, see above)"; fi
+    exit 5
+  fi
 fi
 
 # --- 2. decode ---------------------------------------------------------------------------------------------------
@@ -462,14 +520,14 @@ else
 fi
 
 # --- 3. ple ------------------------------------------------------------------------------------------------------
-record_sha() {  # record_sha FILE: hash it, record it in packed/SHA256SUMS, compare with the manifest if pinned
+record_sha() {  # record_sha FILE [PATH]: hash it (at PATH), compare with the manifest if pinned, record it in packed/SHA256SUMS
   local f="$1" got want; want=$(msha packed "$f")
   (( DRY )) && { show sha256sum "$PK/$f"; return 0; }
-  got=$(nice -n 10 sha256sum "$PK/$f" | cut -d' ' -f1)
-  { grep -v "  $f\$" "$PK/SHA256SUMS" 2>/dev/null || true; echo "$got  $f"; } > "$PK/SHA256SUMS.tmp" && mv "$PK/SHA256SUMS.tmp" "$PK/SHA256SUMS"
+  got=$(nice -n 10 sha256sum "${2:-$PK/$f}" | cut -d' ' -f1)
   if [[ "$want" == - ]]; then log "$f sha256 $got (not pinned in the manifest)"
   elif [[ "$got" == "$want" ]]; then log "$f sha256 $got matches the manifest"
   else log "$f sha256 $got differs from the manifest's $want"; return 1; fi
+  { grep -v "  $f\$" "$PK/SHA256SUMS" 2>/dev/null || true; echo "$got  $f"; } > "$PK/SHA256SUMS.tmp" && mv "$PK/SHA256SUMS.tmp" "$PK/SHA256SUMS"
 }
 if ! has_step ple; then log "step ple: not needed for $CHECKPOINT (the server reads the PLE rows from the checkpoint)"
 elif is_done ple; then log "step ple: done earlier, skipped"
@@ -477,7 +535,7 @@ else
   begin ple
   if step_py ple_repack_nvfp4.py "$C_CKPT" "$P_OUT/packed/$ROWS" &&
      { (( DRY )) || outputs_ok ple || { log "$ROWS is $(fsize "$PK/$ROWS") bytes, want $(msize packed "$ROWS")"; false; }; } &&
-     record_sha "$ROWS"; then
+     { record_sha "$ROWS" || { rm -f "$PK/$ROWS"; false; }; }; then
     finish ple done; mark ple "sha256 $(awk -v f="$ROWS" '$2 == f {print $1}' "$PK/SHA256SUMS" 2>/dev/null)"
   else finish ple failed; exit 5; fi
 fi
@@ -537,9 +595,9 @@ else
       [[ "$(head -c 8 "$PK/$DGXW.partial")" == DGXW0001 ]] || { log "$DGXW.partial: bad magic"; ok=0; }
       [[ "$(head -c 80 "$PK/$DGXW.partial" | tail -c 64 | tr -d '\0')" == "$REV" ]] || { log "$DGXW.partial: header revision is not $REV"; ok=0; }
       size_ok "$PK/$DGXW.partial" "$DGXW" || { log "$DGXW.partial is $(fsize "$PK/$DGXW.partial") bytes, want $(msize packed "$DGXW") (- = not pinned: any non-empty file)"; ok=0; }
-      (( ok )) && mv "$PK/$DGXW.partial" "$PK/$DGXW"
     fi
-    if (( ok )) && record_sha "$DGXW"; then finish pack done; mark pack "sha256 $(awk -v f="$DGXW" '$2 == f {print $1}' "$PK/SHA256SUMS" 2>/dev/null)"
+    # Only a pack with the right hash replaces an earlier one.
+    if (( ok )) && record_sha "$DGXW" "$PK/$DGXW.partial" && { (( DRY )) || mv "$PK/$DGXW.partial" "$PK/$DGXW"; }; then finish pack done; mark pack "sha256 $(awk -v f="$DGXW" '$2 == f {print $1}' "$PK/SHA256SUMS" 2>/dev/null)"
     else finish pack failed; exit 5; fi
   else finish pack failed; exit 5; fi
 fi

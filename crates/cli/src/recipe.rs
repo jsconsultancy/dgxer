@@ -277,6 +277,22 @@ impl Resolved {
         Ok(())
     }
 
+    /// `serve.api_key_file` is absent (`unset`: a server without a key) or names a file.
+    pub fn check_key_file(&self) -> Result<()> {
+        let Some((v, from)) = self.tables.get("serve").and_then(|t| t.get("api_key_file")) else { return Ok(()) };
+        let what = match v {
+            Value::String(s) if !s.trim().is_empty() => return Ok(()),
+            Value::String(_) => "is empty",
+            Value::Integer(_) | Value::Float(_) => "is a number",
+            Value::Boolean(_) => "is true or false",
+            _ => "is not text",
+        };
+        bail!(
+            "serve.api_key_file {what} ({from}). It must name the file that holds the API key. For a server without a key, write \
+             api_key_file = \"unset\" in the recipe, or start with --set api_key_file=unset"
+        )
+    }
+
     /// Checks between tables that need no serve binary.
     pub fn check_cross(&self) -> Result<()> {
         let n = &self.shown;

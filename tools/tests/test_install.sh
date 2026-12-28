@@ -27,7 +27,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/dgxer-install-test.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 RESULTS=$WORK/results
 : >"$RESULTS"
-REAL_TOOLS="sh awk sed grep head dirname mkdir ln mv rm cat cp chmod readlink ls env tr sort tar sha256sum du date"
+REAL_TOOLS="sh awk sed grep find head dirname mkdir ln mv rm cat cp chmod readlink ls env tr sort tar sha256sum du date"
 # The commands a dry run may call: the read-only host checks, git ls-remote, git rev-parse/status on an existing
 # clone, and Docker's read-only queries. Anything else fails the case.
 ALLOWED='^(uname|nvidia-smi|nvcc|df) |^git ls-remote |^git -C [^ ]* (rev-parse HEAD|status --porcelain)$|^docker (info|ps|image inspect) '
@@ -460,6 +460,35 @@ fi
 if (STUB_CLONE_CUT=1 real real-clone-cut 128 --yes --from-source --version v1.1); then
 	expect real-clone-cut-no-tmp no_dir "$S/versions/v1.1/src.tmp"
 fi
+
+# Installed again over a tree that somebody changed: the tree stays until the new clone is here, and then beside it.
+real real-src-install 0 --yes --from-source --version v1.1 || :
+src=$S/versions/v1.1/src
+echo mine >"$src/mine"
+echo 2222222222222222222222222222222222222222 >"$src/.git/HEAD_SHA"
+if (STUB_CLONE_CUT=1 real real-src-cut 128 --yes --from-source --version v1.1); then
+	expect real-src-cut-keeps-tree test "$(cat "$src/mine" 2>/dev/null)" = mine
+	expect real-src-cut-no-tmp no_dir "$src.tmp"
+fi
+if real real-src-again 0 --yes --from-source --version v1.1; then
+	expect real-src-again-new test ! -e "$src/mine" -a -f "$src/TAG"
+	expect real-src-again-old test "$(cat "$src.old/mine" 2>/dev/null)" = mine
+	expect real-src-again-names-it grep -qF "$src.old" "$R/out"
+fi
+# Uninstall: weights in the install's folder, weights beside it and the user's recipe stay.
+mkdir -p "$S/weights/packed" "$R/home/.local/share/dgxer-weights-qwen4" "$R/home/.config/dgxer/recipes"
+echo pack >"$S/weights/packed/w.dgxw"
+echo MODEL_REV=x >"$S/weights/weights.env"
+echo MODEL_REV=x >"$R/home/.local/share/dgxer-weights-qwen4/weights.env"
+echo mine >"$R/home/.config/dgxer/recipes/mine.toml"
+kept_before=$(snapshot "$S/weights"; snapshot "$R/home/.local/share/dgxer-weights-qwen4"; snapshot "$R/home/.config")
+if real real-uninstall-weights 0 --yes --uninstall; then
+	expect real-uninstall-weights-stay test "$(snapshot "$S/weights"; snapshot "$R/home/.local/share/dgxer-weights-qwen4"; snapshot "$R/home/.config")" = "$kept_before"
+	expect real-uninstall-weights-rest-gone test "$(ls -A "$S")" = weights
+	expect real-uninstall-weights-names-them grep -qxF "$S/weights" "$R/out"
+	expect real-uninstall-weights-links-gone test -z "$(find "$B" -type l -lname "$S/*")"
+fi
+rm -rf "$S" "$R/home/.local/share/dgxer-weights-qwen4" "$R/home/.config"
 
 # A dry run makes no stage directory, so it removes none. This one stops after build_model has named its stage (the
 # prefix holds a space), and the stage of an earlier run stays.

@@ -64,12 +64,18 @@ case "$1 $2" in
   "info --format") case "$3" in *Runtimes*) echo '{{"nvidia":{{}},"runc":{{}}}}' ;; *) echo 29.1.3 ;; esac; exit 0 ;;
   "image inspect") grep -qxF "$last" $F/images || {{ echo "Error: No such image: $last" >&2; exit 1; }}
     echo 'sha256:aa {{"dgxer.recipe.qwen4.build_fp":"{fp}","dgxer.model.families":"qwen4,qwen38"}}'; exit 0 ;;
-  "inspect -f") [[ -s $F/state ]] && {{ cat $F/state; exit 0; }}; echo "Error: No such object: $last" >&2; exit 1 ;;
+  "inspect -f")
+    [[ $3 != *OOMKilled* || ! -s $F/ended ]] || {{ cat $F/ended; exit 0; }}
+    # fake/silent: that many calls about a container that was started get no answer.
+    n=$(cat $F/silent 2>/dev/null || echo 0)
+    [[ ! -s $F/state || $n == 0 ]] || {{ echo $((n - 1)) > $F/silent; echo "Error response from daemon: timeout" >&2; exit 1; }}
+    [[ -s $F/state ]] && {{ cat $F/state; exit 0; }}; echo "Error: No such object: $last" >&2; exit 1 ;;
 esac
 case "$1" in
+  logs) echo "a line of the server's output"; echo "Error: CUDA out of memory" >&2; exit 0 ;;
   stop) sed -i 's/^true /false /' $F/state; exit 0 ;;
   rm) rm -f $F/state; exit 0 ;;
-  run) [[ $2 != -d ]] || {{ echo "true sha256:aa qwen4 1" > $F/state; printf 'c%.0s' {{1..64}}; exit 0; }}
+  run) [[ $2 != -d ]] || {{ [[ -s $F/ended ]] || echo "true sha256:aa qwen4 1" > $F/state; printf 'c%.0s' {{1..64}}; exit 0; }}
     case "$last" in --settings-json) cat $F/settings.json; exit 0 ;; --print-config) echo 'port = 8000 # default'; exit 0 ;; esac ;;
 esac
 echo "fake docker: unexpected: $*" >&2; exit 9"#
@@ -122,6 +128,21 @@ echo "fake docker: unexpected: $*" >&2; exit 9"#
             .env_remove("DGXER_SERVE_BIN_QWEN4")
             .output()
             .unwrap()
+    }
+
+    /// Prepared weights and their checkpoint, as files without content. Returns the setting that names them.
+    fn weights(&self) -> String {
+        let (w, rev) = (self.d.join("w"), "00b1f612ea8c24739c2fc38d010d92ce54349e22");
+        std::fs::create_dir_all(&w).unwrap();
+        let env = format!("MODEL_HOST={0}/hub\nMODEL_REV={rev}\nPACKED={0}/w/p.dgxw\nTOKENIZER={0}/w/tokenizer.json\nCHAT_TEMPLATE={0}/w/t.jinja\n", self.d.display());
+        std::fs::write(w.join("weights.env"), env).unwrap();
+        for n in ["p.dgxw", "tokenizer.json", "t.jinja"] {
+            std::fs::write(w.join(n), "").unwrap();
+        }
+        let snapshot = self.d.join("hub/snapshots").join(rev);
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("config.json"), "{}").unwrap();
+        format!("prepare.out={}", w.display())
     }
 
     fn log(&self) -> String {
@@ -353,15 +374,7 @@ fn update_restarts_the_container_servers_it_stopped() {
 #[test]
 fn a_start_under_the_new_name_writes_files_with_the_old_one() {
     let f = Fake::new("oldfiles");
-    let w = f.d.join("w");
-    std::fs::create_dir_all(&w).unwrap();
-    let rev = "00b1f612ea8c24739c2fc38d010d92ce54349e22";
-    let env = format!("MODEL_HOST={0}/hub\nMODEL_REV={rev}\nPACKED={0}/w/p.dgxw\nTOKENIZER={0}/w/tokenizer.json\nCHAT_TEMPLATE={0}/w/t.jinja\n", f.d.display());
-    std::fs::write(w.join("weights.env"), env).unwrap();
-    for n in ["p.dgxw", "tokenizer.json", "t.jinja"] {
-        std::fs::write(w.join(n), "").unwrap();
-    }
-    let out = format!("prepare.out={}", w.display());
+    let (out, w) = (f.weights(), f.d.join("w"));
     // No server answers here, so the start gives up after a second and leaves the container and its record.
     let (ok, _, err) = f.dgxer(&["start", "--recipe", "qwen4-nvfp4", "--detach", "--wait", "1", "--set", &out, "--set", "api_key_file=unset"]);
     assert!(!ok && err.contains("it still runs (dgxer stop --recipe qwen4-nvfp4)"), "{err}");
@@ -377,8 +390,103 @@ fn a_start_under_the_new_name_writes_files_with_the_old_one() {
     assert!(std::fs::read_to_string(w.join("qwen4.lock.toml")).unwrap().contains("\nrecipe = \"qwen4\"\n"));
 }
 
+/// A server in a container does not read this shell's variables. A start says so, and does not go on when the variable for
+/// the key or the address asks for another server than the recipe gives.
+#[test]
+fn a_container_start_compares_the_shells_variables_with_the_recipe() {
+    let f = Fake::new("shellvars");
+    let out = f.weights();
+    let (key, other) = (f.d.join("key"), f.d.join("other"));
+    std::fs::write(&key, "k\n").unwrap();
+    std::fs::write(&other, "o\n").unwrap();
+    let own = f.d.join("config/dgxer/recipes");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("open.toml"), "[recipe]\nname = \"open\"\nextends = \"qwen4-nvfp4\"\n[serve]\nhost = \"0.0.0.0\"\napi_key_file = \"unset\"\n").unwrap();
+    let kf = format!("api_key_file={}", key.display());
+    let (key, other) = (key.display().to_string(), other.display().to_string());
+    // Returns whether a container ran, and what the start said.
+    let start = |recipe: &str, set: &[&str], vars: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(f.d.join("fake/state"));
+        let _ = std::fs::remove_dir_all(f.d.join("state/dgxer/run"));
+        let _ = std::fs::remove_file(f.d.join("log"));
+        let mut args = vec!["start", "--recipe", recipe, "--detach", "--wait", "1", "--set", &out];
+        args.extend(set.iter().flat_map(|s| ["--set", s]));
+        let mut c = Command::new(f.prefix.join("bin/dgxer"));
+        c.args(&args).current_dir(&f.d).env("PATH", format!("{}:/usr/bin:/bin", f.d.join("bin").display())).env("HOME", &f.d);
+        c.env("XDG_STATE_HOME", f.d.join("state")).env("XDG_CONFIG_HOME", f.d.join("config")).envs(vars.iter().copied());
+        let o = c.output().unwrap();
+        (f.log().contains("docker run -d"), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let open = "api_key_file=unset";
+    // Refused before any container runs; the text names the variable and the setting, never a key.
+    for (recipe, set, var, value, says) in [
+        ("qwen4-nvfp4", &[open][..], "DGX_API_KEY", "s3cret", "--set api_key_file=FILE"),
+        ("open", &[], "DGX_API_KEY", "s3cret", "--set api_key_file=FILE"),
+        ("qwen4-nvfp4", &[open], "DGX_API_KEY_FILE", key.as_str(), "--set api_key_file="),
+        ("qwen4-nvfp4", &[&kf], "DGX_API_KEY_FILE", other.as_str(), "--set api_key_file="),
+        ("open", &[], "DGX_HOST", "127.0.0.1", "--set host=127.0.0.1"),
+        ("open", &["host=0"], "DGX_HOST", "127.0.0.1", "--set host=127.0.0.1"),
+        ("qwen4-nvfp4", &[&kf], "DGX_HOST", "0.0.0.0", "--set host=0.0.0.0"),
+    ] {
+        let (ran, err) = start(recipe, set, &[(var, value)]);
+        assert!(!ran && err.contains(var) && err.contains(says) && !err.contains("s3cret"), "{recipe} {set:?} {var}={value}: ran {ran}: {err}");
+    }
+    // The variable asks for what the recipe gives, or is empty, or a key file counts more: the start goes on.
+    for (set, var, value, says) in [
+        (&[open][..], "DGX_HOST", "127.0.0.1", ""),
+        (&[open], "DGX_API_KEY", "", ""),
+        (&[open], "DGX_HOST", " ", ""),
+        (&[&kf], "DGX_API_KEY_FILE", key.as_str(), ""),
+        (&[&kf], "DGX_API_KEY", "s3cret", "the key in the file"),
+        (&[open], "DGX_LANES", "4", "DGX_LANES"),
+    ] {
+        let (ran, err) = start("qwen4-nvfp4", set, &[(var, value)]);
+        assert!(ran && !err.contains("s3cret"), "{set:?} {var}={value}: ran {ran}: {err}");
+        assert!(if says.is_empty() { !err.contains("DGX_") } else { err.contains(var) && err.contains(says) }, "{set:?} {var}={value}: {err}");
+    }
+}
+
 fn names_in(d: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     v.sort();
     v
+}
+
+/// While the server loads, only docker's own word that the container ended ends the start.
+#[test]
+fn a_start_goes_on_when_docker_does_not_answer() {
+    for (silent, says) in [("2", "it still runs"), ("99", "its record stays")] {
+        let f = Fake::new(&format!("silent{silent}"));
+        let out = f.weights();
+        std::fs::write(f.d.join("fake/silent"), silent).unwrap();
+        let (ok, _, err) = f.dgxer(&["start", "--recipe", "qwen4", "--detach", "--wait", "3", "--set", &out, "--set", "api_key_file=unset"]);
+        assert!(!ok && err.contains(says) && !err.contains("the container exited"), "{silent}: {err}");
+        assert_eq!(err.matches("docker did not answer").count(), if silent == "2" { 1 } else { 2 }, "{silent}: {err}");
+        assert_eq!(names_in(&f.d.join("state/dgxer/run")), ["qwen4.json", "qwen4.start-lock"], "{silent}");
+    }
+}
+
+#[test]
+fn a_container_that_ends_while_it_starts_shows_its_errors() {
+    let f = Fake::new("ended");
+    let out = f.weights();
+    std::fs::write(f.d.join("fake/ended"), "exited 1 false\n").unwrap();
+    let (ok, _, err) = f.dgxer(&["start", "--recipe", "qwen4", "--detach", "--wait", "3", "--set", &out, "--set", "api_key_file=unset"]);
+    assert!(!ok && err.contains("the container exited with code 1; docker logs dgxer-qwen4 --tail 20:"), "{err}");
+    assert!(err.contains("Error: CUDA out of memory") && err.contains("a line of the server's output"), "{err}");
+    assert_eq!(names_in(&f.d.join("state/dgxer/run")), ["qwen4.start-lock"]);
+}
+
+/// Docker makes a folder in the place of a missing file or folder that it mounts, so the start looks first.
+#[test]
+fn a_start_without_its_input_files_runs_no_container() {
+    for (gone, says) in [("hub", "the checkpoint "), ("w/tokenizer.json", "the tokenizer "), ("w/t.jinja", "the chat template ")] {
+        let f = Fake::new(&format!("gone-{}", gone.replace('/', "-")));
+        let out = f.weights();
+        let p = f.d.join(gone);
+        if p.is_dir() { std::fs::remove_dir_all(&p).unwrap() } else { std::fs::remove_file(&p).unwrap() }
+        let (ok, _, err) = f.dgxer(&["start", "--recipe", "qwen4", "--detach", "--wait", "1", "--set", &out, "--set", "api_key_file=unset"]);
+        assert!(!ok && err.contains(says) && err.contains("is missing. dgxer setup --recipe qwen4-nvfp4 downloads"), "{gone}: {err}");
+        assert!(!f.log().contains("docker run") && !p.exists(), "{gone}: {}", f.log());
+    }
 }

@@ -21,5 +21,13 @@ for family in qwen4 qwen38; do
   fi
   [[ -x "${!var}" ]] || { echo "check-recipes: $var=${!var} is not an executable" >&2; exit 2; }
 done
+# A case that this machine does not fit skips itself and counts as passed: name each one.
+DGXER_TEST_SKIPS="$(mktemp)"
+export DGXER_TEST_SKIPS
+trap 'rm -f "$DGXER_TEST_SKIPS"' EXIT
 CUDA_VISIBLE_DEVICES= cargo test -j"$JOBS" -p dgx-cli -- --include-ignored
+if [[ -s "$DGXER_TEST_SKIPS" ]]; then
+  echo "check-recipes: these cases tested nothing:"
+  sort -u "$DGXER_TEST_SKIPS" | sed 's/^/  /'
+fi
 echo "check-recipes: OK"

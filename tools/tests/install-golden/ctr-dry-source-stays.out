@@ -5,7 +5,7 @@ host: Linux aarch64, NVIDIA GB10, driver 580.196.07, nvcc 13.0, 417 GiB free at 
 rust: cargo found (<W>/path/cargo)
 source: https://github.com/salient-data/dgxer.git tag v90.2 = 2222222222222222222222222222222222222222 (pinned)
 would run: mkdir -p <W>/home/.local/share/dgxer/versions/v90.2
-would run: rm -rf <W>/home/.local/share/dgxer/versions/v90.2/src <W>/home/.local/share/dgxer/versions/v90.2/src.tmp
+would run: rm -rf <W>/home/.local/share/dgxer/versions/v90.2/src.tmp
 would run: git clone --quiet --depth 1 --branch v90.2 https://github.com/salient-data/dgxer.git <W>/home/.local/share/dgxer/versions/v90.2/src.tmp
 would check: the clone's HEAD is 2222222222222222222222222222222222222222
 would run: mv <W>/home/.local/share/dgxer/versions/v90.2/src.tmp <W>/home/.local/share/dgxer/versions/v90.2/src

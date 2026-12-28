@@ -132,7 +132,7 @@ fn install_bins_are_the_image_binaries() {
 }
 
 /// Every published release tag with the commit it points to in the public repository (salient-data/dgxer), read from
-/// its tags on 2026-12-27. A release adds its row with its pin commit; the staged install.sh must pin every row at
+/// its tags on 2026-12-28. A release adds its row with its pin commit; the staged install.sh must pin every row at
 /// that commit (the v1.4 rule: a missing pin is fixed at the root, on the trunk). The tag v1 predates install.sh.
 const PUBLISHED: &[(&str, &str)] = &[
     ("v1.1", "e3aeffeffb48cfc2a7e9b46fae9923489c6f9973"),
@@ -147,6 +147,7 @@ const PUBLISHED: &[(&str, &str)] = &[
     ("v1.9", "5681f96f5155d06c219d7b0e48f93baf9984b213"),
     ("v1.10", "592c99c1df42e41d05d31d5bf7f4e9dd5ff2583f"),
     ("v1.11", "248c7682cd54588639f2f30bbb12e11ac7cd7003"),
+    ("v1.12", "ae84916a1b45e6476e6b58bcddec8117182f6607"),
 ];
 
 #[test]

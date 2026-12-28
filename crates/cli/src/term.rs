@@ -415,6 +415,11 @@ impl Ui {
         self.item(&format!("{head} {name:<23} "), tone, value);
     }
 
+    /// The columns that a line may fill.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
     /// A list with its heading. `default`: the rows that Enter chooses.
     pub fn list(&mut self, head: &str, rows: &[Row], default: &[usize]) {
         if self.rich {

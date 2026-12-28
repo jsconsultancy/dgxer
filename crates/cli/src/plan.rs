@@ -408,6 +408,21 @@ pub struct StartPlan {
     pub seccomp: Option<PathBuf>,
 }
 
+/// The first file that a container start mounts and that is not there, as weights.env names it. Docker would make a folder
+/// in its place.
+pub fn missing_input(we: &BTreeMap<String, String>) -> Option<String> {
+    let of = |k: &str| we.get(k).filter(|v| !v.is_empty());
+    if let (Some(host), Some(rev)) = (of("MODEL_HOST"), of("MODEL_REV")) {
+        let snapshot = Path::new(host).join("snapshots").join(rev);
+        if !snapshot.join("config.json").is_file() {
+            return Some(format!("the checkpoint {}", snapshot.display()));
+        }
+    }
+    [("TOKENIZER", "the tokenizer"), ("CHAT_TEMPLATE", "the chat template")]
+        .into_iter()
+        .find_map(|(k, what)| of(k).filter(|p| !Path::new(p).is_file()).map(|p| format!("{what} {p}")))
+}
+
 fn canonical_or(p: &str) -> String {
     std::fs::canonicalize(p).map(|c| c.display().to_string()).unwrap_or_else(|_| p.to_string())
 }
@@ -416,6 +431,54 @@ fn canonical_or(p: &str) -> String {
 pub fn image_input_asked(r: &Resolved, variable: Option<&str>) -> bool {
     let on = |v: &str| matches!(v, "true" | "1");
     r.serve().iter().any(|(k, v)| *k == "vision" && (v.as_bool() == Some(true) || v.as_str().is_some_and(on))) || variable.is_some_and(on)
+}
+
+/// Compares the shell's `DGX_*` variables with what a container start of `r` gives its server, which reads the recipe's
+/// settings file and none of these variables (a native server reads both). Returns the lines to show, or an error when the
+/// variable for the key or the address asks for something else. An empty variable counts as absent, as in the server; no text
+/// holds a key.
+pub fn check_shell_variables(r: &Resolved, vars: &[(String, String)], env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>> {
+    let var = |k: &str| vars.iter().find(|(n, v)| n == k && !v.trim().is_empty()).map(|(_, v)| v.trim());
+    let text = |k: &str| match r.get("serve", k) {
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        v => v.map(|v| v.to_string()),
+    };
+    let name = &r.shown;
+    let outside = "is set in this shell, but a server in a container does not read it";
+    let key_file = text("api_key_file").map(|k| expand_path(&k, env)).transpose()?;
+    let mut lines = Vec::new();
+    if let Some(want) = var("DGX_API_KEY_FILE") {
+        let want = std::path::absolute(expand_path(want, env)?)?.display().to_string();
+        let same = |k: &String| std::path::absolute(k).is_ok_and(|k| canonical_or(&k.display().to_string()) == canonical_or(&want));
+        if !key_file.as_ref().is_some_and(same) {
+            let has = key_file.map_or("names no key file".to_string(), |k| format!("names {k}"));
+            bail!("DGX_API_KEY_FILE {outside}, and recipe {name} {has}. Start with --set api_key_file={want}, or unset DGX_API_KEY_FILE");
+        }
+    }
+    if var("DGX_API_KEY").is_some() {
+        if key_file.is_none() && text("api_key").is_none() {
+            bail!(
+                "DGX_API_KEY {outside}, and recipe {name} has no key. Put the key in a file that only you can read and start with \
+                 --set api_key_file=FILE, or unset DGX_API_KEY for a server without a key"
+            );
+        }
+        let counts = if key_file.is_some() { "the key in the file of serve.api_key_file" } else { "the recipe's serve.api_key" };
+        lines.push(format!("DGX_API_KEY {outside}: {counts} counts"));
+    }
+    if let Some(want) = var("DGX_HOST") {
+        let has = text("host").unwrap_or_else(|| "127.0.0.1".into());
+        if has != want {
+            bail!("DGX_HOST {outside}: it says {want}, recipe {name} says {has}. Start with --set host={want}, or unset DGX_HOST");
+        }
+    }
+    let mut rest: Vec<&str> = vars.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, _)| k.as_str()).collect();
+    // DGX_MODEL is the build's variable, not a setting of the server.
+    rest.retain(|k| !["DGX_API_KEY_FILE", "DGX_API_KEY", "DGX_HOST", "DGX_MODEL"].contains(k));
+    rest.sort_unstable();
+    if !rest.is_empty() {
+        lines.push(format!("a server in a container does not read this shell's variables {}: put settings in the recipe, or use --set", rest.join(", ")));
+    }
+    Ok(lines)
 }
 
 /// The server command of `p` as `--check-memory`, reading its settings from `toml`: the serve binary, or the image
