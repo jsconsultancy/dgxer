@@ -4,6 +4,17 @@ What changed for the people who run dgxer, newest first. The full notes of a rel
 [release page](https://github.com/salient-data/dgxer/releases). Prepared weights stay valid across releases unless an entry
 says otherwise.
 
+## v1.12
+
+- **Faster follow-ups when several sessions share a beginning,** for example eight sessions of one coding agent with the same system
+  prompt. The prefix cache now keeps the newest state of each session. Before, such sessions counted as one conversation and
+  pushed each other out, so a follow-up often read its whole prompt again.
+- **Small pictures go first.** A request whose pictures are small, one Full HD screenshot for example, no longer waits behind every
+  large picture that arrived before it. A large picture still gets its turn after a limited number of small ones, and a picture that
+  has begun is finished.
+- **New setting: `vision_steps_per_round`,** 1 to 4, default 1. A higher value reads a picture sooner while other answers run, and slows
+  those answers meanwhile. The default behaves as v1.11.
+
 ## v1.11
 
 - **New: image input for both models.** It is off by default in every recipe. Turn it on with `vision = true` in the recipe's

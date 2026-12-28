@@ -25,6 +25,10 @@ pub(crate) struct OnStream<'a> {
 }
 
 impl Tower for OnStream<'_> {
+    fn steps(&self, patches: usize) -> usize {
+        self.gpu.tower.steps_for(patches)
+    }
+
     fn ready(&mut self) -> anyhow::Result<bool> {
         Ok(self.gpu.tower.ready()?)
     }

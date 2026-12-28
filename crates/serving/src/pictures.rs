@@ -5,8 +5,12 @@
 //!
 //! The tower shares the engine's stream with the decode rounds. A queued round needs the host for its rows of the n-gram
 //! table, so the host must never block (`dgx_engine`'s staging.rs). Hence [`Sight::advance`] waits for nothing, and it
-//! keeps few launches queued: one step while anything decodes or a prompt is read, else [`IDLE_STEPS`] in each of two
-//! batches. The worker calls it once per pass of its loop, with at most one round queued.
+//! keeps few launches queued: one batch of [`Sight::steps_per_round`] steps while anything decodes or a prompt is read, else
+//! [`IDLE_STEPS`] in each of two batches. The worker calls it once per pass of its loop, with at most one round queued.
+//!
+//! The order: a request whose pictures need few steps ([`SMALL_STEPS`]) goes before older ones that need more. Between two
+//! turns of large requests the small ones get at most [`PASS_STEPS`] that way, so a large one always has its turn. Among
+//! small ones, and among large ones, the oldest goes first. A picture that has begun is never interrupted.
 //!
 //! [`Store`] shares out the engine's fixed number of rows. A picture's rows may lie in several parts. Rows stay after their
 //! request, for the next request with the same picture, until others need the room. The oldest unused ones go first.
@@ -25,6 +29,14 @@ use dgx_server::pictures::{Hold, HostBytes, PictureId, PictureIndex, PictureInpu
 
 /// Steps of the tower in one batch while the GPU has nothing else to do.
 const IDLE_STEPS: usize = 4;
+
+/// A request is small if its pictures without rows need at most this many steps together: one Full HD screenshot, or five
+/// pictures of a megapixel.
+const SMALL_STEPS: usize = 166;
+
+/// The most steps that small requests get before an older large one, between two turns of large ones. A turn of a large
+/// request is as long, or one picture if that takes longer.
+const PASS_STEPS: usize = 332;
 
 /// A part of the store: `n` rows from `row0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +197,8 @@ pub(crate) struct ReqMedia {
     pub key: Vec<u32>,
     plan: RopePlan,
     pics: Vec<Pic>,
+    /// The request has had a turn as a large one. It stays large, however little is left.
+    large: bool,
 }
 
 impl ReqMedia {
@@ -218,7 +232,7 @@ impl ReqMedia {
             };
             pics.push(Pic { start: p.start, id: p.id, have });
         }
-        Ok(Some(Box::new(Self { key: cache_ids(prompt, &keys), plan, pics })))
+        Ok(Some(Box::new(Self { key: cache_ids(prompt, &keys), plan, pics, large: false })))
     }
 
     /// The end of the last picture.
@@ -265,6 +279,8 @@ impl ReqMedia {
 
 /// What [`Sight`] needs from the GPU. Nothing here waits.
 pub(crate) trait Tower {
+    /// The steps that a picture of this many patches takes.
+    fn steps(&self, patches: usize) -> usize;
     /// Whether `begin` can start.
     fn ready(&mut self) -> anyhow::Result<bool>;
     /// A picture of `h` x `w` patches, as BF16 bits.
@@ -323,10 +339,41 @@ pub(crate) enum Seen {
     Failed(u64, String),
 }
 
-/// The tower's schedule: one picture at a time, for the oldest request that needs one.
+/// The request whose pictures the tower takes now, one after another.
+#[derive(Clone, Copy)]
+struct Turn {
+    req: u64,
+    large: bool,
+    /// Steps until others may go first. 0: the turn is over.
+    left: usize,
+}
+
+/// A picture that the tower has been given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Began {
+    pub req: u64,
+    pub steps: usize,
+    /// Whether the request had its turn as a large one.
+    pub large: bool,
+}
+
+/// The tower's schedule: one picture at a time, in the order that the module's description gives.
 pub(crate) struct Sight {
     pub store: Store,
+    /// Steps in the one batch beside a decode round (setting `vision_steps_per_round`).
+    pub steps_per_round: usize,
+    /// The last picture that began, for the log. The caller takes it.
+    pub began: Option<Began>,
     run: Option<Run>,
+    turn: Option<Turn>,
+    /// Steps of the small requests that have gone before an older large one since the last turn of a large one.
+    passed: usize,
+    /// [`SMALL_STEPS`] and [`PASS_STEPS`]; a test can switch either rule off.
+    small_steps: usize,
+    pass_steps: usize,
+    /// Test only: a small request without room stops the line, in place of letting the oldest go on.
+    #[cfg(test)]
+    passer_stops: bool,
     #[cfg(test)]
     runs: u64,
     jobs: mpsc::Sender<Job>,
@@ -352,7 +399,15 @@ impl Sight {
         })?;
         Ok(Self {
             store: Store::new(rows, index),
+            steps_per_round: 1,
+            began: None,
             run: None,
+            turn: None,
+            passed: 0,
+            small_steps: SMALL_STEPS,
+            pass_steps: PASS_STEPS,
+            #[cfg(test)]
+            passer_stops: false,
             #[cfg(test)]
             runs: 0,
             jobs,
@@ -367,11 +422,8 @@ impl Sight {
 
     /// Goes on with the pictures of `queue`, oldest request first. `idle`: nothing decodes and no prompt is read.
     pub fn advance(&mut self, queue: &mut [(u64, &mut ReqMedia)], tower: &mut dyn Tower, idle: bool) -> anyhow::Result<Seen> {
-        if self.run.is_none() {
-            let Some((req, m)) = queue.iter_mut().find(|(_, m)| !m.ready()) else { return Ok(Seen::Going) };
-            if !self.start(*req, m)? {
-                return Ok(Seen::NoRoom);
-            }
+        if self.run.is_none() && !self.begin_next(queue, &*tower)? {
+            return Ok(Seen::NoRoom);
         }
         let Some(run) = self.run.as_mut() else { return Ok(Seen::Going) };
         let (req, h, w) = (run.req, run.id.h, run.id.w);
@@ -397,7 +449,7 @@ impl Sight {
             run.stage = Stage::Steps;
             run.bytes = None;
         }
-        let (batches, steps) = if idle { (2, IDLE_STEPS) } else { (1, 1) };
+        let (batches, steps) = if idle { (2, IDLE_STEPS) } else { (1, self.steps_per_round) };
         if tower.queued()? >= batches {
             return Ok(Seen::Going);
         }
@@ -418,31 +470,106 @@ impl Sight {
             let hold = self.store.keep(run.id, run.at.clone());
             let (_, m) = queue.iter_mut().find(|(r, _)| *r == run.req).expect("a request that leaves takes its run along (abandon)");
             m.pics[run.pic].have = Have::Rows(run.at, Some(hold));
+            // The same picture at another place of the request, at once: a request whose turn is over then needs nothing more.
+            let twins: Vec<usize> = (0..m.pics.len()).filter(|&i| m.pics[i].id == run.id && matches!(m.pics[i].have, Have::Pixels(..))).collect();
+            let found = twins.into_iter().filter_map(|i| self.store.get(&run.id).map(|(at, hold)| (i, at, hold))).collect();
+            self.settle(m, found);
         }
         tower.mark()?;
         Ok(Seen::Going)
     }
 
+    /// The steps that the pictures of `m` still need. One that the store has by now needs none, and one that the request
+    /// holds twice counts once.
+    fn steps_left(&self, m: &ReqMedia, tower: &dyn Tower) -> usize {
+        let new = |p: &Pic| matches!(p.have, Have::Pixels(..)) && !self.store.kept.contains_key(&p.id);
+        let first = |i: usize| !m.pics[..i].iter().any(|q| q.id == m.pics[i].id && new(q));
+        m.pics.iter().enumerate().filter(|&(i, p)| new(p) && first(i)).map(|(_, p)| tower.steps(4 * p.tokens())).sum()
+    }
+
+    /// Gives the tower the next picture of `queue`, if one needs it. False: no room.
+    fn begin_next(&mut self, queue: &mut [(u64, &mut ReqMedia)], tower: &dyn Tower) -> anyhow::Result<bool> {
+        // For each request that waits, its steps and whether it is large.
+        let need: Vec<Option<(usize, bool)>> = queue
+            .iter()
+            .map(|(_, m)| (!m.ready()).then(|| self.steps_left(m, tower)).map(|n| (n, n > self.small_steps || m.large && n > 0)))
+            .collect();
+        let Some(oldest) = need.iter().position(Option::is_some) else { return Ok(true) };
+        let first = |large: bool| need.iter().position(|n| n.is_some_and(|n| n.1 == large));
+        let first_large = first(true);
+        if first_large.is_none() {
+            self.passed = 0;
+        }
+        let passes = |i: usize| first_large.is_some_and(|l| l < i);
+        let steps_of = |i: usize| need[i].map_or(0, |n| n.0);
+        // The turn goes on. Else the oldest small request, if it is the oldest of all or may still pass. Else the oldest.
+        let under_way = self.turn.filter(|t| t.left > 0).and_then(|t| queue.iter().zip(&need).position(|(q, n)| q.0 == t.req && n.is_some()));
+        let small = first(false).filter(|&i| !passes(i) || self.passed + steps_of(i) <= self.pass_steps);
+        let mut i = under_way.or(small).unwrap_or(oldest);
+        let (req, m) = &mut queue[i];
+        let mut begun = self.start(*req, m, i > oldest)?;
+        let next_best = !begun && i > oldest;
+        #[cfg(test)]
+        let next_best = next_best && !self.passer_stops;
+        if next_best {
+            // A request that passes others must not stop them, nor cost one of them its place for want of room.
+            i = oldest;
+            let (req, m) = &mut queue[i];
+            begun = self.start(*req, m, false)?;
+        }
+        if !begun {
+            return Ok(false);
+        }
+        // Without a run the store had the pictures.
+        let Some(run) = &self.run else { return Ok(true) };
+        let (req, steps) = (run.req, tower.steps(4 * run.id.h as usize * run.id.w as usize));
+        let turn = match self.turn {
+            Some(t) if t.req == req && t.left > 0 => t,
+            _ if need[i].is_some_and(|n| n.1) => {
+                self.passed = 0;
+                queue[i].1.large = true;
+                Turn { req, large: true, left: self.pass_steps }
+            }
+            _ => {
+                // All its pictures count now, because the request is finished before another one begins.
+                if passes(i) {
+                    self.passed += steps_of(i);
+                }
+                Turn { req, large: false, left: steps_of(i) }
+            }
+        };
+        self.turn = Some(Turn { left: turn.left.saturating_sub(steps), ..turn });
+        self.began = Some(Began { req, steps, large: turn.large });
+        Ok(true)
+    }
+
     /// Gives the tower the next picture of a request, or finds that the store has them all by now. False: no room.
-    fn start(&mut self, req: u64, m: &mut ReqMedia) -> anyhow::Result<bool> {
+    /// `passes`: older requests wait. Without room the request then stays as it was. If it kept a hold on rows that it found,
+    /// it could be the one that must give way to an older request.
+    fn start(&mut self, req: u64, m: &mut ReqMedia, passes: bool) -> anyhow::Result<bool> {
         // Another request may have brought a picture in the meantime, or the same request may hold it twice.
-        for p in &mut m.pics {
-            if let Have::Pixels(_, _, at) = &mut p.have
+        let mut found: Vec<(usize, Vec<Part>, Hold)> = Vec::new();
+        for (i, p) in m.pics.iter().enumerate() {
+            if matches!(p.have, Have::Pixels(..))
                 && let Some((there, hold)) = self.store.get(&p.id)
             {
-                if let Some(at) = at.take() {
-                    self.store.give(at);
-                }
-                p.have = Have::Rows(there, Some(hold));
+                found.push((i, there, hold));
             }
         }
-        // Room for all of them at once: two requests that each wait for the other's rows would wait for ever.
+        // Room for all the others at once: two requests that each wait for the other's rows would wait for ever.
         let mut want: Vec<usize> = Vec::new();
         for (i, p) in m.pics.iter().enumerate() {
             let twin = |q: &Pic| q.id == p.id && matches!(q.have, Have::Pixels(_, _, Some(_)));
-            if matches!(p.have, Have::Pixels(_, _, None)) && !want.iter().any(|&j| m.pics[j].id == p.id) && !m.pics.iter().any(twin) {
+            if matches!(p.have, Have::Pixels(_, _, None))
+                && !found.iter().any(|f| f.0 == i)
+                && !want.iter().any(|&j| m.pics[j].id == p.id)
+                && !m.pics.iter().any(twin)
+            {
                 want.push(i);
             }
+        }
+        if !passes {
+            self.settle(m, std::mem::take(&mut found));
         }
         if !want.is_empty() {
             let Some(room) = self.store.reserve(&want.iter().map(|&i| m.pics[i].tokens()).collect::<Vec<_>>()) else { return Ok(false) };
@@ -452,6 +579,7 @@ impl Sight {
                 }
             }
         }
+        self.settle(m, found);
         let Some(pic) = m.pics.iter().position(|p| matches!(p.have, Have::Pixels(_, _, Some(_)))) else { return Ok(true) };
         let p = &mut m.pics[pic];
         let Have::Pixels(rgb, bytes, Some(at)) = std::mem::replace(&mut p.have, Have::Running) else { unreachable!() };
@@ -465,6 +593,15 @@ impl Sight {
         anyhow::ensure!(self.jobs.send(job).is_ok(), "the thread that prepares pictures has ended");
         self.run = Some(Run { req, pic, id: p.id, at, bytes: Some(bytes), stage: Stage::Patches(made) });
         Ok(true)
+    }
+
+    /// The request takes the rows that the store has for these of its pictures. Room that it had for them goes back.
+    fn settle(&mut self, m: &mut ReqMedia, found: Vec<(usize, Vec<Part>, Hold)>) {
+        for (i, there, hold) in found {
+            if let Have::Pixels(_, _, Some(at)) = std::mem::replace(&mut m.pics[i].have, Have::Rows(there, Some(hold))) {
+                self.store.give(at);
+            }
+        }
     }
 
     /// The tower's run ends if it is for `req`.
@@ -482,6 +619,7 @@ impl Sight {
         if self.run.take().is_some_and(|r| matches!(r.stage, Stage::Steps)) {
             tower.abandon();
         }
+        (self.turn, self.passed) = (None, 0);
         self.store.clear();
     }
 
@@ -513,11 +651,13 @@ pub(crate) fn gives_way(reading: bool, holds: &[bool]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dgx_engine::vision::step_count;
 
-    /// A tower whose runs take `len` steps, and a GPU that finishes `lag` batches late.
+    /// A tower whose runs take `len` steps, or with `len` 0 as many as the real one at `step_rows` patches a step.
     #[derive(Default)]
     struct Fake {
         len: usize,
+        step_rows: usize,
         left: Option<usize>,
         begun: Vec<(u32, u32, u16)>,
         copies: Vec<(usize, Part)>,
@@ -533,13 +673,16 @@ mod tests {
     }
 
     impl Tower for Fake {
+        fn steps(&self, patches: usize) -> usize {
+            if self.len > 0 { self.len } else { step_count(patches, self.step_rows) }
+        }
         fn ready(&mut self) -> anyhow::Result<bool> {
             Ok(!self.busy_upload)
         }
         fn begin(&mut self, p: &[u16], h: u32, w: u32) -> anyhow::Result<()> {
             anyhow::ensure!(!self.refuse, "no");
             assert!(self.left.is_none(), "a run began over another");
-            self.left = Some(self.len);
+            self.left = Some(self.steps((h * w) as usize));
             self.begun.push((h, w, p[0]));
             Ok(())
         }
@@ -696,6 +839,346 @@ mod tests {
     }
 
     #[test]
+    fn beside_decoding_there_is_one_batch_of_as_many_steps_as_set() {
+        assert_eq!(sight(8).steps_per_round, 1, "the default is one step");
+        for n in 1..=4 {
+            let (mut s, b) = (sight(1000), bytes());
+            s.steps_per_round = n;
+            let mut t = Fake { len: 29, ..Fake::default() };
+            let mut m = request(&mut s, &b, &[id(1, 8, 8)]).unwrap();
+            assert_eq!(run(&mut s, &mut t, &mut [(7, &mut m)], false), Seen::Going);
+            assert_eq!((t.steps, t.largest, t.most), (29, n, 1));
+            // A GPU that finishes nothing gets no second batch.
+            let mut t = Fake { len: 29, ..Fake::default() };
+            let mut m = request(&mut s, &b, &[id(2, 8, 8)]).unwrap();
+            while t.steps == 0 {
+                s.advance(&mut [(8, &mut m)], &mut t, false).unwrap();
+            }
+            for _ in 0..100 {
+                s.advance(&mut [(8, &mut m)], &mut t, false).unwrap();
+            }
+            assert_eq!((t.most, t.steps), (1, n));
+        }
+    }
+
+    /// The usual screenshots, from the resize and the step count that the server uses. The table is in the plan and the report.
+    #[test]
+    fn which_screenshots_are_small() {
+        use dgx_server::vision::{DEFAULT_MAX_IMAGE_PIXELS, FACTOR, MIN_PIXELS, PATCH, smart_resize};
+        for (w, h, patches, steps) in [(1920, 1080, 8160, 166), (2560, 1440, 14_400, 332), (2880, 1800, 20_160, 415), (3840, 2160, 32_640, 664)] {
+            let (rh, rw) = smart_resize(h, w, FACTOR, MIN_PIXELS, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
+            let p = (rh / PATCH * (rw / PATCH)) as usize;
+            // dgx-serve-cuda's STEP_ROWS.
+            let n = step_count(p, 4096);
+            println!("{w} x {h}: read as {rw} x {rh}, {p} patches, {n} steps, {}", if n <= SMALL_STEPS { "small" } else { "large" });
+            assert_eq!((p, n), (patches, steps), "{w} x {h}");
+        }
+    }
+
+    struct Rnd(u64);
+
+    impl Rnd {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 11) % n as u64) as usize
+        }
+    }
+
+    /// Steps of a request whose pictures have these sizes in tokens, on a tower with 4 patches (one token) a step: 29 for one
+    /// token, else 83 for each. So 2 is as long as a Full HD screenshot, 12 as a picture of 12 megapixels.
+    fn cost(pics: &[u32]) -> usize {
+        pics.iter().map(|&n| step_count(4 * n as usize, 4)).sum()
+    }
+
+    /// Requests that wait for the tower beside decoding, with room for all of them.
+    struct Line {
+        s: Sight,
+        t: Fake,
+        b: Arc<HostBytes>,
+        seeing: Vec<(u64, Box<ReqMedia>)>,
+        /// The pictures of each request that has arrived; its number is its place here.
+        all: Vec<Vec<u32>>,
+        /// Each picture that began, and the steps done before it.
+        began: Vec<(Began, usize)>,
+        made: u64,
+    }
+
+    impl Line {
+        fn new() -> Self {
+            let t = Fake { step_rows: 4, ..Fake::default() };
+            Self { s: sight(1 << 16), t, b: bytes(), seeing: Vec::new(), all: Vec::new(), began: Vec::new(), made: 0 }
+        }
+
+        fn arrive(&mut self, pics: &[u32]) -> usize {
+            let mut ids = Vec::new();
+            for &w in pics {
+                self.made += 1;
+                let mut digest = [1; 32];
+                digest[1..9].copy_from_slice(&self.made.to_le_bytes());
+                ids.push(PictureId { digest, h: 1, w });
+            }
+            let m = request(&mut self.s, &self.b, &ids).unwrap();
+            self.seeing.push((self.all.len() as u64, m));
+            self.all.push(pics.to_vec());
+            self.all.len() - 1
+        }
+
+        /// One step more. False: no request waits.
+        fn go(&mut self) -> bool {
+            self.seeing.retain(|(_, m)| !m.ready());
+            if self.seeing.is_empty() {
+                return false;
+            }
+            let before = self.t.steps;
+            while self.t.steps == before {
+                let mut q: Vec<(u64, &mut ReqMedia)> = self.seeing.iter_mut().map(|(r, m)| (*r, &mut **m)).collect();
+                assert_eq!(self.s.advance(&mut q, &mut self.t, false).unwrap(), Seen::Going);
+                if let Some(b) = self.s.began.take() {
+                    self.began.push((b, before));
+                }
+                self.t.queued = 0;
+                std::thread::yield_now();
+            }
+            true
+        }
+
+        fn large(&self, req: usize) -> bool {
+            cost(&self.all[req]) > SMALL_STEPS
+        }
+
+        fn has_begun(&self, req: usize) -> bool {
+            self.began.iter().any(|b| b.0.req == req as u64)
+        }
+
+        /// For each picture that began, whether a turn of a large request starts with it. Worked out here from the order and
+        /// the sizes, not from what the schedule says about itself.
+        fn turns(&self) -> Vec<bool> {
+            let mut now: Option<(u64, usize)> = None;
+            let mut out = Vec::new();
+            for (b, _) in &self.began {
+                let goes_on = matches!(now, Some((req, had)) if req == b.req && had < PASS_STEPS);
+                let large = self.large(b.req as usize);
+                out.push(large && !goes_on);
+                now = large.then(|| (b.req, if goes_on { now.unwrap().1 } else { 0 } + b.steps));
+            }
+            out
+        }
+    }
+
+    /// Mark C1, over random arrivals: once a small request is here, at most one turn of a large one starts before it, if it and
+    /// the small ones in front that have not begun need at most PASS_STEPS. Gives the number of such requests, and the longest
+    /// wait in steps of those and of the small ones with more in front.
+    fn small_ones_wait_for_one_turn(l: &mut Line, seed: u64) -> Result<(usize, usize, usize), String> {
+        let mut r = Rnd::new(seed);
+        // Request, pictures begun and steps done when it came, whether the mark covers it.
+        let mut came: Vec<(usize, usize, usize, bool)> = Vec::new();
+        l.arrive(&[12]);
+        l.arrive(&[12]);
+        while l.all.len() < 40 || !l.seeing.is_empty() {
+            if l.all.len() < 40 && r.below(240) == 0 {
+                let kinds: [&[u32]; 9] = [&[1], &[2], &[1, 1], &[1, 1, 1, 1, 1], &[3], &[12], &[16], &[1; 12], &[2, 2, 2]];
+                let small = r.below(3) > 0;
+                let req = l.arrive(kinds[if small { r.below(4) } else { 4 + r.below(5) }]);
+                assert_eq!(small, !l.large(req));
+                if small {
+                    let front: usize = l.seeing.iter().map(|s| s.0 as usize).filter(|&q| !l.large(q) && !l.has_begun(q)).map(|q| cost(&l.all[q])).sum();
+                    came.push((req, l.began.len(), l.t.steps, front <= PASS_STEPS));
+                }
+            }
+            if !l.go() && l.all.len() < 40 {
+                l.arrive(&[12]);
+            }
+        }
+        let turns = l.turns();
+        let (mut covered, mut longest, mut longest_behind) = (0, 0, 0);
+        for (req, from, steps, in_mark) in came {
+            let at = l.began.iter().position(|b| b.0.req == req as u64).expect("every request had its turn");
+            let (before, wait) = (turns[from..at].iter().filter(|&&t| t).count(), l.began[at].1 - steps);
+            if !in_mark {
+                longest_behind = longest_behind.max(wait);
+                continue;
+            }
+            (covered, longest) = (covered + 1, longest.max(wait));
+            if before > 1 {
+                return Err(format!("seed {seed}: {before} turns of large requests before request {req}"));
+            }
+        }
+        Ok((covered, longest, longest_behind))
+    }
+
+    #[test]
+    fn a_small_request_waits_for_one_large_turn_at_most() {
+        let (mut covered, mut longest, mut behind) = (0, 0, 0);
+        for seed in 0..40 {
+            let mut l = Line::new();
+            let (c, w, b) = small_ones_wait_for_one_turn(&mut l, seed).unwrap();
+            (covered, longest, behind) = (covered + c, longest.max(w), behind.max(b));
+            // Mark C3: nobody passes a request of its own class.
+            for large in [false, true] {
+                let mut order: Vec<u64> = l.began.iter().map(|b| b.0.req).filter(|&q| l.large(q as usize) == large).collect();
+                order.dedup();
+                let mut sorted = order.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(order, sorted, "seed {seed}, large {large}");
+            }
+        }
+        println!("{covered} small requests in the mark, the longest wait {longest} steps; with more small ones in front {behind} steps");
+        assert!(covered > 300, "only {covered}");
+        // The control: without small requests going first, the mark is missed.
+        let missed = (0..40).filter(|&seed| {
+            let mut l = Line::new();
+            l.s.small_steps = 0;
+            small_ones_wait_for_one_turn(&mut l, seed).is_err()
+        });
+        assert!(missed.count() > 0, "the mark holds without the rule");
+    }
+
+    /// Mark C2: small requests without end, and four turns of large ones. Before each turn at most PASS_STEPS go to small ones.
+    fn large_ones_have_their_turns(l: &mut Line, seed: u64) -> Result<(), String> {
+        let mut r = Rnd::new(seed);
+        let larges: [&[u32]; 3] = [&[12], &[12, 12], &[3]];
+        larges.iter().for_each(|p| _ = l.arrive(p));
+        let own: usize = larges.iter().map(|p| cost(p)).sum();
+        while l.t.steps < own + 4 * PASS_STEPS {
+            while l.seeing.iter().filter(|s| !l.large(s.0 as usize)).count() < 4 {
+                let small: [&[u32]; 3] = [&[1], &[2], &[1, 1, 1]];
+                l.arrive(small[r.below(3)]);
+            }
+            l.go();
+        }
+        let (mut passed, mut turns) = (0, 0);
+        for ((b, _), turn) in l.began.iter().zip(l.turns()) {
+            if turn {
+                (passed, turns) = (0, turns + 1);
+            } else if !l.large(b.req as usize) && turns < 4 {
+                passed += b.steps;
+                if passed > PASS_STEPS {
+                    return Err(format!("seed {seed}: {passed} steps of small requests before turn {}", turns + 1));
+                }
+            }
+        }
+        if turns == 4 { Ok(()) } else { Err(format!("seed {seed}: {turns} turns of 4")) }
+    }
+
+    #[test]
+    fn small_requests_without_end_do_not_stop_the_large_ones() {
+        for seed in 0..20 {
+            large_ones_have_their_turns(&mut Line::new(), seed).unwrap();
+            // The control: without the limit the large ones never have a turn.
+            let mut l = Line::new();
+            l.s.pass_steps = usize::MAX;
+            assert!(large_ones_have_their_turns(&mut l, seed).is_err());
+        }
+    }
+
+    /// Mark C4: with one class alone, each request in the order of its arrival, picture after picture, as before v1.12.
+    #[test]
+    fn requests_of_one_class_alone_keep_their_order() {
+        let small: [&[u32]; 4] = [&[2], &[1, 1, 1], &[1], &[1, 1, 1, 1, 1]];
+        let large: [&[u32]; 4] = [&[12], &[1; 14], &[2, 2, 2], &[16, 3]];
+        for (kinds, is_large) in [(small, false), (large, true)] {
+            let mut l = Line::new();
+            let (mut want, mut at) = (Vec::new(), 0);
+            for (req, pics) in kinds.iter().chain(&kinds).enumerate() {
+                assert_eq!(l.arrive(pics), req);
+                assert_eq!(l.large(req), is_large);
+                for &n in *pics {
+                    want.push((Began { req: req as u64, steps: cost(&[n]), large: is_large }, at));
+                    at += cost(&[n]);
+                }
+            }
+            while l.go() {}
+            assert_eq!((&l.began, l.t.steps), (&want, at));
+        }
+    }
+
+    /// Mark C5: small and large requests in a store that one large request nearly fills, with shared pictures and cancels.
+    /// Every request ends, no row is lost or given twice, and none is refused after it has begun. Gives the requests that were
+    /// refused, and the times that a small one went before an older large one.
+    fn a_full_store(seed: u64, passer_stops: bool) -> Result<(usize, usize), String> {
+        const ROWS: usize = 24;
+        let (mut r, b) = (Rnd::new(seed), bytes());
+        let (mut s, mut t) = (sight(ROWS), Fake { step_rows: 4, ..Fake::default() });
+        s.passer_stops = passer_stops;
+        let (mut seeing, mut reading): (Vec<(u64, Box<ReqMedia>)>, Vec<Box<ReqMedia>>) = Default::default();
+        let (mut next, mut begun): (u64, Vec<u64>) = (0, Vec::new());
+        let (mut refused, mut passed, mut last, mut still) = (0, 0, (0, 0, 0), 0);
+        while next < 60 || !seeing.is_empty() || !reading.is_empty() {
+            if next < 60 && seeing.len() < 6 && r.below(200) == 0 {
+                let kinds: [&[u32]; 8] = [&[1], &[2], &[1, 1], &[1, 1, 1, 1], &[16, 5], &[12, 3], &[16], &[3, 3, 3]];
+                // Six pictures of each size, so that requests share some.
+                let ids: Vec<PictureId> = kinds[r.below(8)].iter().map(|&w| id((6 * w as usize + r.below(6)) as u8, 1, w)).collect();
+                seeing.push((next, request(&mut s, &b, &ids).map_err(|e| format!("{e:?}"))?));
+                next += 1;
+            }
+            let waits = matches!(&s.run, Some(r) if matches!(r.stage, Stage::Patches(_)));
+            if !waits && r.below(20_000) == 0 && !seeing.is_empty() {
+                let (req, mut m) = seeing.remove(r.below(seeing.len()));
+                s.drop_request(req, &mut m, &mut t);
+            }
+            let before = s.passed;
+            let mut q: Vec<(u64, &mut ReqMedia)> = seeing.iter_mut().map(|(r, m)| (*r, &mut **m)).collect();
+            match s.advance(&mut q, &mut t, r.below(2) == 0).unwrap() {
+                Seen::Going => {}
+                Seen::Failed(..) => return Err("nothing fails here".into()),
+                Seen::NoRoom => {
+                    let holds: Vec<bool> = seeing.iter().map(|(_, m)| m.holds_rows()).collect();
+                    if let Some(i) = gives_way(!reading.is_empty(), &holds) {
+                        let (req, mut m) = seeing.remove(i);
+                        if begun.contains(&req) {
+                            return Err(format!("seed {seed}: request {req} is refused after it has begun"));
+                        }
+                        s.drop_request(req, &mut m, &mut t);
+                        refused += 1;
+                    }
+                }
+            }
+            passed += (s.passed > before) as usize;
+            begun.extend(s.began.take().map(|b| b.req));
+            t.queued = t.queued.saturating_sub(r.below(2));
+            while let Some(i) = seeing.iter().position(|(_, m)| m.ready()) {
+                reading.push(seeing.remove(i).1);
+            }
+            if !reading.is_empty() && r.below(100) == 0 {
+                reading.remove(0).release();
+            }
+            let mut out: Vec<Part> = s.run.iter().flat_map(|r| r.at.clone()).collect();
+            for (_, m) in &seeing {
+                out.extend(m.pics.iter().filter_map(|p| if let Have::Pixels(_, _, Some(at)) = &p.have { Some(at.clone()) } else { None }).flatten());
+            }
+            whole(&s.store, ROWS, &out);
+            // Turns that wait for the helper thread do not count: they take as long as the machine likes.
+            let now = (t.steps, next, seeing.len() + reading.len());
+            still = if now != last { 0 } else { still + !waits as usize };
+            last = now;
+            if still > 50_000 {
+                return Err(format!("seed {seed}: stuck with {} requests", seeing.len()));
+            }
+        }
+        Ok((refused, passed))
+    }
+
+    #[test]
+    fn a_small_request_that_goes_first_costs_nobody_a_refusal() {
+        let (mut refused, mut passed) = (0, 0);
+        for seed in 0..40 {
+            let (r, p) = a_full_store(seed, false).unwrap();
+            (refused, passed) = (refused + r, passed + p);
+        }
+        println!("{passed} times a small request went before an older large one; {refused} requests refused, none after it had begun");
+        assert!(passed > 40 && refused > 0, "the store was never short: {passed} passed, {refused} refused");
+        // The control: when a small request without room stops the line, requests wait for ever or are refused.
+        // The helper thread's timing changes the sequence, so 40 seeds can all go well. It stops at the first that does not.
+        assert!((0..1000).any(|seed| a_full_store(seed, true).is_err()), "the mark holds without the rule");
+    }
+
+    #[test]
     fn the_oldest_unused_picture_leaves_first_and_a_held_one_stays() {
         let (mut s, b) = (sight(192), bytes());
         let mut t = Fake { len: 1, ..Fake::default() };
@@ -831,7 +1314,7 @@ mod tests {
         assert!(!n.ready());
         run(&mut s, &mut t, &mut [(2, &mut n)], false);
         assert_ne!(m.lane().rows[0].row0, n.lane().rows[0].row0);
-        // A request that holds the picture twice, and loses it between its two places.
+        // A request that holds the picture twice: both places have its rows at once, so it loses nothing.
         n.release();
         s.store.forget(&x);
         m.release();

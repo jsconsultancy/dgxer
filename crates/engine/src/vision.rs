@@ -397,6 +397,11 @@ impl VisionTower {
         self.max_patches
     }
 
+    /// The number of [`step`](Self::step) calls of a run of `patches` patches ([`step_count`]).
+    pub fn steps_for(&self, patches: usize) -> usize {
+        step_count(patches, self.step_rows)
+    }
+
     /// For a check's control, from the next `begin` on: each patch of an image gets the position (embedding and rope)
     /// of the image's patch from the other end, while its pixels and its place in the output stay.
     #[cfg(feature = "vision-control")]

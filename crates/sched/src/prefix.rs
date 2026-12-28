@@ -26,7 +26,7 @@
 //! with the same timestamp. A node's tails go with it.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::pool::RefPool;
 
@@ -47,12 +47,23 @@ struct Node {
     /// completion's rows): a later prefill-written copy of the same block replaces it on insert,
     /// so a restore reads the KV a cold recompute writes.
     decode: bool,
+    /// A prompt went through this block. False: only replies did ([`PrefixCache::evict_unprotected`]).
+    prompt: bool,
+    /// The first block of a prompt's end that a later prompt of the same session left behind
+    /// ([`PrefixCache::note_sides`]).
+    left: bool,
+    /// Children that a prompt went through and that are not `left`. Two or more: sessions fork below this block.
+    prompt_children: u32,
     snap: Option<u32>,
     children: HashMap<Box<[u32]>, usize>,
     last_use: u64,
     /// Cached completions ending in this node's next block.
     tails: Vec<Tail>,
 }
+
+/// A cached snapshot: (recency, depth, node, tail index; None: the block snapshot). Recency is the node's
+/// `last_use` for a block snapshot and the tail's own for a tail.
+pub(crate) type Holder = (u64, usize, usize, Option<usize>);
 
 /// A cached completion's end past its last full block: its tokens (0 to 63), the
 /// partial KV page holding them (None when there are none) and the snapshot at
@@ -187,6 +198,7 @@ impl PrefixCache {
     /// to the snapshot it returns.
     pub fn lookup(&mut self, prompt: &[u32], pages: &mut RefPool, snaps: &mut RefPool) -> Hit {
         let path = self.walk(prompt);
+        self.note_sides(prompt, &path);
         // The deepest block snapshot leaving at least one token to compute.
         let block_hit = path
             .iter()
@@ -255,7 +267,7 @@ impl PrefixCache {
         if full == 0 || seq_pages.len() < full + !rest.is_empty() as usize {
             return Some(snap);
         }
-        let rejected = self.insert_from(&tokens[..full * BLOCK], seq_pages, &[], pages, decode_from);
+        let rejected = self.insert_blocks(&tokens[..full * BLOCK], seq_pages, &[], pages, decode_from, false);
         debug_assert!(rejected.is_empty());
         let path = self.walk(&tokens[..full * BLOCK]);
         debug_assert_eq!(path.len(), full);
@@ -290,6 +302,13 @@ impl PrefixCache {
     /// prefill-written page instead (the cache retains the new page and releases the old one, which
     /// stays live while a lane's page row still holds it). `usize::MAX`: every block prefill-written.
     pub fn insert_from(&mut self, tokens: &[u32], seq_pages: &[u32], snapshots: &[(usize, u32)], pages: &mut RefPool, decode_from: usize) -> Vec<u32> {
+        self.insert_blocks(tokens, seq_pages, snapshots, pages, decode_from, true)
+    }
+
+    /// [`insert_from`](Self::insert_from) for a prompt (`prompt`), or for a finished turn, whose blocks past its
+    /// prompt hold a reply. A reply's block that a later prompt sends back becomes a prompt's block then.
+    #[rustfmt::skip]
+    fn insert_blocks(&mut self, tokens: &[u32], seq_pages: &[u32], snapshots: &[(usize, u32)], pages: &mut RefPool, decode_from: usize, prompt: bool) -> Vec<u32> {
         let blocks = (tokens.len() / BLOCK).min(seq_pages.len());
         let mut path = Vec::with_capacity(blocks);
         let mut parent = None;
@@ -314,6 +333,9 @@ impl PrefixCache {
                         depth: b + 1,
                         page: seq_pages[b],
                         decode: b >= decode_from,
+                        prompt: false,
+                        left: false,
+                        prompt_children: 0,
                         snap: None,
                         children: HashMap::new(),
                         last_use: 0,
@@ -338,6 +360,20 @@ impl PrefixCache {
                     id
                 }
             };
+            if prompt {
+                // A session that ran beside the one that left it is a session of its own.
+                self.count_side(id);
+                if !self.node(id).prompt {
+                    self.nodes[id].as_mut().unwrap().prompt = true;
+                    if let Some(p) = parent {
+                        self.nodes[p].as_mut().unwrap().prompt_children += 1;
+                        let sides = self.prompt_sides(p);
+                        if sides.len() > 2 {
+                            sides.into_iter().for_each(|s| self.count_side(s));
+                        }
+                    }
+                }
+            }
             path.push(id);
             parent = Some(id);
         }
@@ -367,6 +403,12 @@ impl PrefixCache {
             None => self.root.remove(&n.tokens),
             Some(p) => self.nodes[p].as_mut().unwrap().children.remove(&n.tokens),
         };
+        if let Some(p) = n.parent
+            && n.prompt
+            && !n.left
+        {
+            self.nodes[p].as_mut().unwrap().prompt_children -= 1;
+        }
         pages.release_cached(n.page);
         if let Some(s) = n.snap {
             snaps.release(s);
@@ -425,27 +467,162 @@ impl PrefixCache {
         true
     }
 
-    /// The root block above node `i`: its conversation, for [`evict_unprotected`](Self::evict_unprotected).
-    fn root_of(&self, mut i: usize) -> usize {
-        while let Some(p) = self.node(i).parent {
-            i = p;
-        }
-        i
+    /// Block `i`'s children that a prompt went through, those left behind included.
+    fn prompt_sides(&self, i: usize) -> Vec<usize> {
+        self.node(i).children.values().copied().filter(|&c| self.node(c).prompt).collect()
     }
 
-    /// Retention `recent2`: drops the least recently used snapshot holder
-    /// that is not among the `keep` most recent holders of its conversation. A holder is a node's block
-    /// snapshot (dropped with its blocks kept) or one of its completion tails (dropped with its page).
-    /// A conversation is the subtree under one root block. Recency is the node's `last_use` for a block
-    /// snapshot and the tail's own for a tail. Ties go deepest first, both when protecting and when
-    /// evicting, as in the LRU order.
+    /// The side `i` counts as a session again, if it had been left behind.
+    fn count_side(&mut self, i: usize) {
+        if std::mem::take(&mut self.nodes[i].as_mut().unwrap().left)
+            && let Some(p) = self.node(i).parent
+        {
+            self.nodes[p].as_mut().unwrap().prompt_children += 1;
+        }
+    }
+
+    /// Tells an admitted prompt (`path`: its cached blocks) that goes on with a session from one that starts beside it.
     ///
-    /// Under LRU, with the least recently used conversation's deepest node going first, a follow-up turn
-    /// lost the one snapshot it needed: F1A S8 had 17 of 40 follow-ups restore nothing. False if every
-    /// holder is protected.
-    pub fn evict_unprotected(&mut self, keep: usize, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
-        // (recency, depth, node, tail index; None: the block snapshot)
-        let mut h: Vec<(u64, usize, usize, Option<usize>)> = Vec::new();
+    /// A prompt that contains a session's own multiple of [`SNAP_EVERY`], and then leaves the session's last prompt,
+    /// goes on with that session: the user edited the text, or the client compacted it. The end it leaves behind is no
+    /// session any more and protects nothing. It counts again when a prompt passes through it, which shows that two
+    /// sessions run side by side. So does a third prompt that leaves at the same block: that is a common beginning, as
+    /// when the sessions of one client start one after the other. An edit's next one leaves at another block.
+    fn note_sides(&mut self, prompt: &[u32], path: &[usize]) {
+        path.iter().for_each(|&i| self.count_side(i));
+        let known = path.iter().take_while(|&&i| self.node(i).prompt).count();
+        if known == 0 || known == prompt.len() / BLOCK {
+            return;
+        }
+        let at = path[known - 1];
+        match self.prompt_sides(at)[..] {
+            [] => {}
+            [side] => {
+                if !self.node(side).left && self.passed_own_boundary(at) && !self.trunk().contains(&at) {
+                    self.nodes[side].as_mut().unwrap().left = true;
+                    self.nodes[at].as_mut().unwrap().prompt_children -= 1;
+                }
+            }
+            ref sides => sides.iter().for_each(|&s| self.count_side(s)),
+        }
+    }
+
+    /// Whether a multiple of [`SNAP_EVERY`] lies between the deepest fork above block `i` and `i` itself.
+    fn passed_own_boundary(&self, i: usize) -> bool {
+        let mut at = Some(i);
+        while let Some(j) = at {
+            let n = self.node(j);
+            if n.prompt_children >= 2 {
+                return false;
+            }
+            if n.depth.is_multiple_of(SNAP_EVERY / BLOCK) {
+                return true;
+            }
+            at = n.parent;
+        }
+        false
+    }
+
+    /// The trunk: every block at or above a fork between sessions. Replies make no fork: a client that does not send
+    /// a reply back unchanged leaves the tree beside it at every turn. Nor do forks in an end that was left behind.
+    fn trunk(&self) -> HashSet<usize> {
+        let mut trunk = HashSet::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.as_ref().is_some_and(|n| n.prompt_children >= 2) {
+                let (mut above, mut at) = (Vec::new(), Some(i));
+                while let Some(j) = at.filter(|j| !trunk.contains(j)) {
+                    if self.node(j).left {
+                        above.clear();
+                        break;
+                    }
+                    above.push(j);
+                    at = self.node(j).parent;
+                }
+                trunk.extend(above);
+            }
+        }
+        trunk
+    }
+
+    /// The session block `i` belongs to, named by its top block: what lies below the deepest fork between sessions,
+    /// with its replies, or everything under the root block when none fork there. None: the trunk, which
+    /// several sessions share, a reply that hangs on it, or an end that was left behind.
+    fn session_of(&self, mut i: usize, trunk: &HashSet<usize>) -> Option<usize> {
+        if trunk.contains(&i) {
+            return None;
+        }
+        loop {
+            if self.node(i).left {
+                return None;
+            }
+            match self.node(i).parent {
+                Some(p) if trunk.contains(&p) => return self.node(i).prompt.then_some(i),
+                Some(p) => i = p,
+                None => return Some(i),
+            }
+        }
+    }
+
+    /// Whether the session `top` protects snapshots of its own: it is alone under its root block, or its prompt
+    /// reaches a multiple of [`SNAP_EVERY`] below the fork.
+    fn has_own_boundary(&self, top: usize) -> bool {
+        if self.node(top).parent.is_none() {
+            return true;
+        }
+        // No fork lies below `top`, so at most one child is a prompt's and not left behind.
+        let mut at = Some(top);
+        while let Some(i) = at {
+            if self.node(i).depth.is_multiple_of(SNAP_EVERY / BLOCK) {
+                return true;
+            }
+            at = self.node(i).children.values().copied().find(|&c| self.node(c).prompt && !self.node(c).left);
+        }
+        false
+    }
+
+    /// The trunk's block snapshots that are protected: the deepest one above each session without a boundary of its
+    /// own, which restores from it, and [`common_beginning`](Self::common_beginning).
+    fn shared_boundaries(&self, trunk: &HashSet<usize>) -> HashSet<usize> {
+        let mut shared: HashSet<usize> = self.common_beginning(trunk).into_iter().collect();
+        for &f in trunk.iter().filter(|&&f| self.node(f).prompt_children >= 2) {
+            let short = |&c: &usize| self.node(c).prompt && !self.node(c).left && !trunk.contains(&c) && !self.has_own_boundary(c);
+            if !self.node(f).children.values().any(short) {
+                continue;
+            }
+            let mut at = Some(f);
+            while let Some(i) = at {
+                if self.node(i).snap.is_some() {
+                    shared.insert(i);
+                    break;
+                }
+                at = self.node(i).parent;
+            }
+        }
+        shared
+    }
+
+    /// The deepest snapshot at or above the outermost fork of the client used last, among the clients whose sessions
+    /// fork: at most one in the whole cache. A new session of that client restores from it, and so does one that
+    /// replaces its history by a summary. Sessions with boundaries of their own do not protect it.
+    fn common_beginning(&self, trunk: &HashSet<usize>) -> Option<usize> {
+        let mut at = self.root.values().copied().filter(|i| trunk.contains(i)).max_by_key(|&i| (self.node(i).last_use, i))?;
+        let mut deepest = None;
+        loop {
+            let n = self.node(at);
+            if n.snap.is_some() {
+                deepest = Some(at);
+            }
+            if n.prompt_children >= 2 {
+                return deepest;
+            }
+            // Above the outermost fork the trunk is one chain.
+            at = n.children.values().copied().find(|c| trunk.contains(c))?;
+        }
+    }
+
+    /// Every holder, most recent first, deepest first among equals.
+    fn holders(&self) -> Vec<Holder> {
+        let mut h: Vec<Holder> = Vec::new();
         for (i, n) in self.nodes.iter().enumerate() {
             let Some(n) = n else { continue };
             if n.snap.is_some() {
@@ -455,19 +632,12 @@ impl PrefixCache {
                 h.push((tl.last_use, n.depth, i, Some(t)));
             }
         }
-        // Most recent first, deepest first among equals: the first `keep` per conversation are protected.
         h.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        let mut seen: HashMap<usize, usize> = HashMap::new();
-        let mut victim: Option<(u64, usize, usize, Option<usize>)> = None;
-        for &x in &h {
-            let c = seen.entry(self.root_of(x.2)).or_insert(0);
-            *c += 1;
-            // Unprotected: keep the least recently used, the deepest among equals.
-            if *c > keep && victim.is_none_or(|v| x.0 < v.0 || (x.0 == v.0 && x.1 > v.1)) {
-                victim = Some(x);
-            }
-        }
-        let Some((_, _, i, tail)) = victim else { return false };
+        h
+    }
+
+    /// Drops a holder: a block snapshot (its block stays) or a completion tail with its page.
+    pub(crate) fn drop_holder(&mut self, (_, _, i, tail): Holder, pages: &mut RefPool, snaps: &mut RefPool) {
         let n = self.nodes[i].as_mut().unwrap();
         match tail {
             Some(t) => {
@@ -479,7 +649,72 @@ impl PrefixCache {
             }
             None => snaps.release(n.snap.take().unwrap()),
         }
+    }
+
+    /// Retention `recent2`: drops the least recently used holder that no session protects. A session
+    /// ([`session_of`](Self::session_of)) protects its `keep` most recent holders. Below a fork, one whose prompt
+    /// reaches no multiple of [`SNAP_EVERY`] of its own (a short subagent request) protects only the deepest boundary
+    /// above the fork, which others can share. One boundary more is protected in the whole cache
+    /// ([`common_beginning`](Self::common_beginning)). An end that its session left behind ([`note_sides`](Self::note_sides))
+    /// protects nothing. Ties go deepest first, both when protecting and when evicting, as in
+    /// the LRU order; the trunk's go last and shallowest first, because a new session restores at its deepest.
+    ///
+    /// Under LRU, with the least recently used conversation's deepest node going first, a follow-up turn
+    /// lost the one snapshot it needed: F1A S8 had 17 of 40 follow-ups restore nothing. With one count for everything
+    /// under a root block, the sessions of one client shared `keep` snapshots, because their prompts begin alike.
+    /// False if every holder is protected.
+    pub fn evict_unprotected(&mut self, keep: usize, pages: &mut RefPool, snaps: &mut RefPool) -> bool {
+        let trunk = self.trunk();
+        let open = self.unprotected(keep, &trunk);
+        let order = |&(t, depth, i, _): &Holder| {
+            let depth = depth as i64;
+            if trunk.contains(&i) { (t, true, depth) } else { (t, false, -depth) }
+        };
+        let Some(victim) = open.into_iter().min_by_key(order) else { return false };
+        self.drop_holder(victim, pages, snaps);
         true
+    }
+
+    /// The holders that no session protects, most recent first ([`evict_unprotected`](Self::evict_unprotected)).
+    fn unprotected(&self, keep: usize, trunk: &HashSet<usize>) -> Vec<Holder> {
+        let shared = self.shared_boundaries(trunk);
+        let mut seen: HashMap<usize, usize> = HashMap::new();
+        let mut open = self.holders();
+        open.retain(|&(_, _, i, tail)| match self.session_of(i, trunk) {
+            None => tail.is_some() || !shared.contains(&i),
+            Some(top) if self.has_own_boundary(top) => {
+                let c = seen.entry(top).or_insert(0);
+                *c += 1;
+                *c > keep
+            }
+            Some(_) => true,
+        });
+        open
+    }
+
+    /// How many holders the session at the end of `prompt` protects; 0 for an end that was left behind (tests).
+    #[cfg(test)]
+    pub(crate) fn protected_of(&self, prompt: &[u32], keep: usize) -> usize {
+        let trunk = self.trunk();
+        let Some(top) = self.walk(prompt).last().and_then(|&i| self.session_of(i, &trunk)) else { return 0 };
+        let open = self.unprotected(keep, &trunk);
+        self.holders().iter().filter(|h| self.session_of(h.2, &trunk) == Some(top) && !open.contains(h)).count()
+    }
+
+    /// The holders of the session that `prompt`, a running lane's, belongs to, most recent first, deepest first among
+    /// equals. Empty: the prompt leaves the tree beside another session's, so it starts one. None: no sessions fork
+    /// above or beside it.
+    pub(crate) fn own_holders(&self, prompt: &[u32]) -> Option<Vec<Holder>> {
+        let path = self.walk(prompt);
+        let known = path.iter().take_while(|&&i| self.node(i).prompt).count();
+        let last = *path[..known].last()?;
+        if known < prompt.len() / BLOCK && self.node(last).prompt_children > 0 {
+            return Some(Vec::new());
+        }
+        let trunk = self.trunk();
+        let top = self.session_of(last, &trunk)?;
+        self.node(top).parent?;
+        Some(self.holders().into_iter().filter(|h| self.session_of(h.2, &trunk) == Some(top)).collect())
     }
 
     /// Evicts everything (for tests and shutdown).
@@ -829,5 +1064,135 @@ mod tests {
         assert_eq!(c.lookup(&a[..600], &mut pages, &mut snaps), Hit::default());
         c.clear(&mut pages, &mut snaps);
         assert_eq!((pages.free_count(), snaps.free_count()), (1000, 8));
+    }
+
+    /// Caches the turn `prompt` + `reply` with its tail, after the prompt itself, as a finished lane does.
+    fn cache_turn(c: &mut PrefixCache, prompt: &[u32], reply: &[u32], pages: &mut RefPool, snaps: &mut RefPool) {
+        let t: Vec<u32> = prompt.iter().chain(reply).copied().collect();
+        let p = pages.alloc_n(t.len().div_ceil(BLOCK)).unwrap();
+        assert!(c.insert(prompt, &p, &[], pages).is_empty());
+        let s = snaps.alloc().unwrap();
+        assert_eq!(c.insert_completion(&t, &p, s, pages), None);
+        pages.release_all(&p);
+    }
+
+    /// Each node's count of prompt children is right, and a prompt's block hangs on a prompt's block.
+    fn check_prompt_marks(c: &PrefixCache) {
+        for n in c.nodes.iter().flatten() {
+            let sides = n.children.values().filter(|&&i| c.node(i).prompt).count();
+            let left = n.children.values().filter(|&&i| c.node(i).left).count();
+            assert_eq!(n.prompt_children as usize, sides - left);
+            assert!(n.prompt || sides == 0, "a prompt's block below a reply's");
+            assert!(n.prompt || !n.left, "a reply's block was left behind");
+            assert!(left <= 1, "two sides of one block were left behind");
+        }
+    }
+
+    /// Replies that the client does not send back leave the session whole; a prompt that leaves the tree beside
+    /// another prompt makes a fork, and the fork goes when one side is evicted.
+    #[test]
+    fn only_prompts_make_a_fork() {
+        let (mut pages, mut snaps) = (RefPool::new(1000), RefPool::new(8));
+        let mut c = PrefixCache::new();
+        let a = seq(1, 4000);
+        for (k, n) in [1000usize, 2000, 3000].into_iter().enumerate() {
+            cache_turn(&mut c, &a[..n], &seq(10 + k as u32, 200), &mut pages, &mut snaps);
+            assert!(c.trunk().is_empty(), "the reply after {n} tokens made a fork");
+            check_prompt_marks(&c);
+        }
+        assert!(c.own_holders(&a).is_none(), "one session under its root block");
+        // An edit at 1,280 tokens: block 20 is the last common one.
+        let mut b = a[..1280].to_vec();
+        b.extend(seq(2, 1000));
+        assert_eq!(c.own_holders(&b).map(|h| h.len()), Some(0), "a new session beside the old one");
+        cache_turn(&mut c, &b, &seq(20, 200), &mut pages, &mut snaps);
+        check_prompt_marks(&c);
+        assert_eq!(c.trunk().len(), 20);
+        assert_eq!(c.own_holders(&b).map(|h| h.len()), Some(1));
+        // The old side is the older one and goes first.
+        while !c.trunk().is_empty() {
+            assert!(c.evict_one(&mut pages, &mut snaps));
+            check_prompt_marks(&c);
+        }
+        assert_eq!(c.lookup(&b, &mut pages, &mut snaps), Hit::default(), "its one snapshot lies past the prompt");
+        assert_eq!(c.path_pages(&b).len(), b.len() / BLOCK, "the new side is still whole");
+        c.clear(&mut pages, &mut snaps);
+        assert_eq!((pages.free_count(), snaps.free_count()), (1000, 8));
+    }
+
+    /// Short requests with a common beginning past 2,048 tokens protect that boundary, once, and no tail.
+    #[test]
+    fn short_sessions_protect_only_the_boundary_they_share() {
+        let (mut pages, mut snaps) = (RefPool::new(1000), RefPool::new(4));
+        let mut c = PrefixCache::new();
+        let base = seq(1, 2200);
+        let p: Vec<Vec<u32>> = (2..5).map(|k| base.iter().copied().chain(seq(k, 300)).collect()).collect();
+        let first = run_and_cache(&mut c, &p[0], &mut pages, &mut snaps);
+        pages.release_all(&first);
+        for (k, p) in p.iter().enumerate() {
+            cache_turn(&mut c, p, &seq(30 + k as u32, 100), &mut pages, &mut snaps);
+        }
+        assert_eq!((c.snapshots(), c.completions(), snaps.free_count()), (4, 3, 0));
+        for left in [2, 1, 0] {
+            assert!(c.evict_unprotected(2, &mut pages, &mut snaps));
+            assert_eq!(c.completions(), left);
+        }
+        assert!(!c.evict_unprotected(2, &mut pages, &mut snaps), "the common boundary is protected");
+        for p in &p {
+            let h = c.lookup(p, &mut pages, &mut snaps);
+            assert_eq!(h.tokens, 2048);
+            pages.release_all(&h.pages);
+            snaps.release(h.snapshot.unwrap());
+        }
+        c.clear(&mut pages, &mut snaps);
+        assert_eq!((pages.free_count(), snaps.free_count()), (1000, 4));
+    }
+
+    /// Random prompts, turns and evictions over common beginnings: the marks stay right and every reference returns.
+    #[test]
+    fn prompt_marks_survive_random_evictions() {
+        let (mut pages, mut snaps) = (RefPool::new(3000), RefPool::new(12));
+        let mut c = PrefixCache::new();
+        let base = seq(1, 6000);
+        let mut rng = 98765u64;
+        let mut next = |m: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % m as u64) as usize
+        };
+        let mut marked = 0;
+        for _ in 0..600 {
+            if next(3) == 0 {
+                for _ in 0..next(40) {
+                    c.evict_one(&mut pages, &mut snaps);
+                }
+            } else {
+                let mut p = base[..64 + next(5000)].to_vec();
+                p.extend(seq(2 + next(6) as u32, 64 + next(1500)));
+                let h = c.lookup(&p, &mut pages, &mut snaps);
+                pages.release_all(&h.pages);
+                h.tail_page.into_iter().for_each(|p| pages.release(p));
+                h.snapshot.into_iter().for_each(|s| snaps.release(s));
+                check_prompt_marks(&c);
+                marked += c.nodes.iter().flatten().filter(|n| n.left).count();
+                c.evict_for_pages(200, &mut pages, &mut snaps);
+                while snaps.free_count() < 4 {
+                    assert!(c.evict_unprotected(2, &mut pages, &mut snaps) || c.evict_snapshot(&mut pages, &mut snaps));
+                }
+                if next(2) == 0 {
+                    let q = run_and_cache(&mut c, &p, &mut pages, &mut snaps);
+                    pages.release_all(&q);
+                } else {
+                    // A repeated turn is not adopted twice, so its reply differs each time.
+                    let r: Vec<u32> = (0..65 + next(300)).map(|_| next(50_000) as u32).collect();
+                    cache_turn(&mut c, &p, &r, &mut pages, &mut snaps);
+                }
+            }
+            check_prompt_marks(&c);
+        }
+        assert!(marked > 0, "no end was ever left behind: the test does not reach the mark");
+        c.clear(&mut pages, &mut snaps);
+        assert_eq!((pages.free_count(), snaps.free_count()), (3000, 12));
     }
 }

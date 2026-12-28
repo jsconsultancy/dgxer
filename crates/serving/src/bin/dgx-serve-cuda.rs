@@ -83,7 +83,8 @@ const _: () = assert!(dgx_server::api::DEFAULT_REAL_VOCAB == dgx_engine::VOCAB);
 const _: () = assert!(dgx_server::tokenizer::MODEL_VOCAB as usize == dgx_engine::VOCAB);
 use dgx_serving::{CudaEngine, WorkerConfig, config};
 
-/// The patches that one step of the vision tower takes through a layer; the decode rounds wait for one step at a time.
+/// The patches that one step of the vision tower takes through a layer; the decode rounds wait for `vision_steps_per_round`
+/// steps at a time.
 const STEP_ROWS: usize = 4096;
 
 #[path = "../../../engine/src/bin/common/load.rs"]
@@ -140,6 +141,7 @@ fn main() -> anyhow::Result<()> {
         wc.admit_window = std::time::Duration::from_secs_f64(ms.trim().parse::<f64>()? / 1e3);
     }
     wc.prefill_quantum_ms = cfg.parse("prefill_quantum_ms")?;
+    wc.vision_steps_per_round = cfg.parse("vision_steps_per_round")?;
     // None: production depth (adaptive, up to 8); Some(d): fixed depth d.
     let fixed: Option<u32> = cfg.opt("fixed_depth")?;
     let spec = cfg.flag("spec");

@@ -22,7 +22,7 @@ pub const HIDDEN: &str = "(set, not shown)";
 /// The server's settings that hold a number, or true or false. Their values are shown.
 pub const NUMBERS: &[&str] = &[
     "port", "max_model_len", "max_body_bytes", "retry_after_s", "sse_ping_s", "stream_budget_bytes", "max_waiting", "queue_timeout_s", "vision",
-    "vision_max_image_pixels", "vision_max_decoded_bytes", "vision_min_pixels", "vision_max_aspect", "lanes", "snapshots", "kv_tokens", "pass_rows",
+    "vision_max_image_pixels", "vision_max_decoded_bytes", "vision_min_pixels", "vision_max_aspect", "vision_steps_per_round", "lanes", "snapshots", "kv_tokens", "pass_rows",
     "prefill_rows_per_round", "prefill_first", "pack_admission", "admit_window_ms", "first_round_ahead", "prefill_quantum_ms", "reserve_max_new",
     "round_tokens", "default_lanes", "turn_cache", "prompt_snap", "decode_page_swap", "health_clean_rounds", "cache_insert_check",
     "nonspec_max_rows", "spec", "fixed_depth", "conf_stop", "batch_depth", "batch_conf_stop", "cum_stop", "copy_first", "lane_window",

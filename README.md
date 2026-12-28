@@ -293,16 +293,16 @@ packs are never touched.
 
 ## The image without the installer
 
-`ghcr.io/salient-data/dgxer:v1.11` holds both models' servers, the preparation tools and the `dgxer` command. You can use it
+`ghcr.io/salient-data/dgxer:v1.12` holds both models' servers, the preparation tools and the `dgxer` command. You can use it
 without `install.sh`. The same [terms](#quickstart) apply. The source code of what the image holds is in a second
-image, `ghcr.io/salient-data/dgxer:v1.11-sources`. The [notices](THIRD_PARTY_NOTICES.md#the-container-image) say how to copy
+image, `ghcr.io/salient-data/dgxer:v1.12-sources`. The [notices](THIRD_PARTY_NOTICES.md#the-container-image) say how to copy
 the files out of it.
 
 **1. Pull the image, and copy the `dgxer` command out of it.** The command runs on the host and starts the containers.
 `dgxer setup` needs an installed `dgxer`, so make the key yourself.
 
 ```bash
-IMAGE=ghcr.io/salient-data/dgxer:v1.11
+IMAGE=ghcr.io/salient-data/dgxer:v1.12
 docker pull "$IMAGE"
 mkdir dgxer
 docker run --rm --entrypoint tar "$IMAGE" -C /opt/dgxer/host -ch . | tar x -C dgxer
@@ -359,7 +359,7 @@ rebuild.
 Spark:
 
 ```bash
-tools/build-image.sh        # at a release tag: dgxer:v1.11 (the tag's name); anywhere else: dgxer:dev
+tools/build-image.sh        # at a release tag: dgxer:v1.12 (the tag's name); anywhere else: dgxer:dev
 ```
 
 For each model it builds `dgx-serve-cuda`, `dgx-weights` and `dgx-serve` the way `dgxer build` does (see
@@ -462,9 +462,9 @@ as the built-in recipes, and they can share a prepared weights directory with `d
 
 Run every step from the root of a dgxer source tree, in one shell. Do this once, for either model:
 
-1. Get the source at a release tag, for its scripts: `git clone --branch v1.11 https://github.com/salient-data/dgxer && cd
-   dgxer`. Then get the image under the name `dgxer:v1.11`, one of two ways:
-   - pull it: `docker pull ghcr.io/salient-data/dgxer:v1.11 && docker tag ghcr.io/salient-data/dgxer:v1.11 dgxer:v1.11`. Its
+1. Get the source at a release tag, for its scripts: `git clone --branch v1.12 https://github.com/salient-data/dgxer && cd
+   dgxer`. Then get the image under the name `dgxer:v1.12`, one of two ways:
+   - pull it: `docker pull ghcr.io/salient-data/dgxer:v1.12 && docker tag ghcr.io/salient-data/dgxer:v1.12 dgxer:v1.12`. Its
      [terms](#quickstart) apply;
    - build it with `tools/build-image.sh` (see [Build from source](#build-from-source)). A build outside a release tag is `dgxer:dev`, so use that
      name in the commands instead.
@@ -506,11 +506,11 @@ hf download nvidia/Qwen3.8-Flash-Next-FP4-Local --revision 3c1a551a78413644741ed
 
 # Prepare the weights: verify the download, decode its CSF scales, repack the PLE table, write the packed file.
 # Resumable: rerun the same command after an interruption. Logs go to $W/prepare/.
-tools/prepare-weights.sh --image dgxer:v1.11 --out "$W"
+tools/prepare-weights.sh --image dgxer:v1.12 --out "$W"
 
 # Serve on this machine only (127.0.0.1), port 8100, with the key required, in the container dgxer-qwen38.
 set -a; . "$W/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer:v1.11 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.12 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_PLE_ROWS DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen38
@@ -579,14 +579,14 @@ hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --revision fc694b54fb0174e0913e6adf8
 
 # Verify the download and write the packed file (71.4 GiB). The packed file records revision fc694b54, and the
 #    server refuses it with any other checkpoint. Resumable.
-tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.11 --out "$WN"
+tools/prepare-weights.sh --checkpoint nvfp4 --image dgxer:v1.12 --out "$WN"
 
 # Serve, with this weights.env, then wait until GET /health answers 200. weights.env sets MODEL_HOST to the checkpoint's
 #    directory in the Hugging Face cache. It also sets DGX_PLE_ROWS empty. The server reads this checkpoint's PLE rows
 #    from the shards and ignores DGX_PLE_ROWS; the empty value clears a rows path that an FP4-Local weights.env sourced
 #    earlier may have left in the shell.
 set -a; . "$WN/weights.env"; set +a
-NAME=dgxer-qwen38 IMAGE=dgxer:v1.11 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
+NAME=dgxer-qwen38 IMAGE=dgxer:v1.12 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 EXTRA_ARGS=--pack-admission \
   DGX_LANE_CAP=off DGX_COPY=1 PASS_ENV="DGX_LANE_CAP DGX_COPY" \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen38
@@ -612,13 +612,13 @@ hf download nvidia/Qwen4-35B-A3B-NVFP4 --revision 00b1f612ea8c24739c2fc38d010d92
 
 # Prepare the weights: verify the download, convert the tokenizer, write the packed file (22.6 GB). Resumable:
 # rerun the same command after an interruption.
-tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.11 --out "$W4"
+tools/prepare-weights.sh --checkpoint qwen4 --image dgxer:v1.12 --out "$W4"
 
 # Serve on this machine only (127.0.0.1), port 8100, with the key required, in the container dgxer-qwen4.
 # weights.env also sets TOKENIZER and CHAT_TEMPLATE, which serve-engine.sh mounts read-only, and the server's
 # model name follows from MODEL_REV: qwen4-35b-nvidia.
 set -a; . "$W4/weights.env"; set +a
-NAME=dgxer-qwen4 IMAGE=dgxer:v1.11 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
+NAME=dgxer-qwen4 IMAGE=dgxer:v1.12 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen4
 ```
@@ -646,7 +646,7 @@ no other download than `qwen4-nvfp4`.
 - With the `dgxer` command, use the recipe `qwen4-bf16` with `doctor`, `prepare` and `start`, as in [Step by step](#step-by-step). It writes to
   `/data/dgxer-weights-qwen4-bf16`, or to the folder of that name in `~/.local/share`, as the other recipes do.
 - With Docker, prepare with `--dense bf16`, then run the serve step above with `. /data/dgxer-weights-qwen4-bf16/weights.env`:
-  `tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.11 --out /data/dgxer-weights-qwen4-bf16`.
+  `tools/prepare-weights.sh --checkpoint qwen4 --dense bf16 --image dgxer:v1.12 --out /data/dgxer-weights-qwen4-bf16`.
 
 Its packed file, `qwen4-35b-nvidia-00b1f612-bf16.dgxw`, is about 25.8 GB instead of 22.6 GB, and serving it uses
 correspondingly more memory. Its weights.env sets `DENSE_PRECISION=bf16`, which `tools/serve-engine.sh` passes to the
@@ -671,11 +671,11 @@ hf download nvidia/Qwen4-35B-A3B-FP4-Local --revision fffdb878884da620f04712f9f7
 
 # Prepare the weights: verify the download, write the PLE row table (11.9 GiB), convert the tokenizer, write the packed
 # file. Resumable: rerun the same command after an interruption.
-tools/prepare-weights.sh --checkpoint qwen4-fp4local --image dgxer:v1.11 --out "$WF"
+tools/prepare-weights.sh --checkpoint qwen4-fp4local --image dgxer:v1.12 --out "$WF"
 
 # Serve as for the NVFP4 checkpoint, with DGX_PLE_ROWS from weights.env passed to the server.
 set -a; . "$WF/weights.env"; set +a
-NAME=dgxer-qwen4 IMAGE=dgxer:v1.11 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 PASS_ENV=DGX_PLE_ROWS \
+NAME=dgxer-qwen4 IMAGE=dgxer:v1.12 ENGINE=cuda MAXLEN=262144 BIND_HOST=127.0.0.1 PASS_ENV=DGX_PLE_ROWS \
   API_KEY_FILE="$HOME/.config/dgxer/api-key" tools/serve-engine.sh
 wait_dgxer dgxer-qwen4
 ```
@@ -919,11 +919,16 @@ The full contract is in the module comments of `crates/server/src/api.rs`, `anth
   moment while a very long prompt is read, now and then for more than half a second.
 - **Large pictures take time.** One picture alone, until the first token of the answer: a Full HD screenshot (1920 x 1080) takes
   about 1 second, a 4K screenshot (3840 x 2160) about 5 seconds with Qwen4 and 6 seconds with Qwen3.8, and a picture at the size
-  limit of 16,777,216 pixels 17 to 19 seconds. Pictures are read one at a time, in the order they arrive, so a small picture
-  also waits for a large one before it. While other answers run, a large picture can take up to about five times as long as
-  alone. Those answers go on meanwhile, but more slowly. With Qwen3.8 they can pause for some seconds while a very long
-  prompt or a picture at the size limit is read. Send a smaller picture, or set a lower `vision_max_image_pixels`: a
-  larger picture is then made smaller first.
+  limit of 16,777,216 pixels 17 to 19 seconds. Pictures are read one at a time. A request with small pictures, up to one Full HD
+  screenshot, goes before older requests with large ones, but it waits for the picture that is being read. After a limited number
+  of small ones the oldest large one has its turn. Screenshots above Full HD count as large and keep their place in line. While
+  other answers run, a large picture can take up to about five times as long as alone. Those answers go on meanwhile, but more
+  slowly; `vision_steps_per_round` shifts the balance. With Qwen3.8 they can pause for some seconds while a very long prompt or a
+  picture at the size limit is read. Send a smaller picture, or set a lower `vision_max_image_pixels`: a larger picture is then
+  made smaller first.
+- **Sessions with a common beginning.** The prefix cache keeps states of 16 points by default (`snapshots`), and up to two for
+  each session. With more than 8 sessions, or when sessions start one after another and share beginnings of different lengths, a
+  follow-up can still read part of its prompt again. It costs time and does not change the answer.
 - **A tag in an old answer.** An assistant message that you send back without a reasoning field can still hold one live
   `</think>`: its first one is read as the end of its reasoning. Every other special spelling in a conversation's history is text.
 - **Greedy output can differ with batch composition.** Requests share verify rounds, so at a near-tie between two

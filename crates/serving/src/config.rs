@@ -219,6 +219,7 @@ pub static SETTINGS: &[Setting] = &[
     row("vision_max_decoded_bytes", int(1, BIG), "4294967296", B, "crates/serving/src/bin/dgx-serve-cuda.rs:134 (main)", "Most bytes of pixels one request's images may take together, at 3 bytes a pixel (4 GiB); over it, 400."),
     row("vision_min_pixels", int(1, BIG), "65536", E, "crates/server/src/vision.rs:62 (min_pixels)", "Smallest resized image in pixels (the preprocessor's min_pixels); smaller images are scaled up."),
     row("vision_max_aspect", float(1.0, 1e6), "200.0", E, "crates/server/src/vision.rs:68 (max_aspect_ratio)", "Largest accepted ratio of an image's long side to its short side."),
+    row("vision_steps_per_round", int(1, 4), "1", B, "crates/serving/src/bin/dgx-serve-cuda.rs (main)", "Steps of the vision tower queued beside each decode round while a picture is read. More steps read a picture sooner and slow running answers meanwhile. No effect while nothing decodes and no prompt is read."),
     // ── scheduler and admission ──
     row("lanes", int(1, 64), "8", B, "crates/serving/src/bin/dgx-serve-cuda.rs:107 (main)", "Concurrent sequences (at most MAX_LANES, 64)."),
     row("snapshots", int(0, BIG), "16", B, "crates/serving/src/bin/dgx-serve-cuda.rs:108 (main)", "Prefix-cache snapshot slots (about 59 MB each)."),
@@ -235,7 +236,7 @@ pub static SETTINGS: &[Setting] = &[
     row("default_lanes", int(1, 64), "6", E, "crates/sched/src/lane.rs:26 (default_lanes)", "Lanes of LaneTable::new / Scheduler::new (library default only; the server passes lanes)."),
     row("turn_cache", Kind::Bool, "true", E, "crates/serving/src/worker.rs:495 (run)", "Cache a finished turn's state as a completion for the conversation's next request.").existed(),
     row("prompt_snap", Kind::Bool, "false", E, "crates/serving/src/worker.rs:368 (prompt_snap_from_env)", "Cache each prompt's end state and turn on keep-turns eviction.").existed(),
-    row("snap_retention", Kind::Str, "", E, "crates/serving/src/worker.rs:383 (retention_from_env)", "Snapshot retention: unset or \"\" the model's default (recent2 on both models: Qwen4 builds since their first release, and Qwen3.8 builds since v1.1 (was lru)); lru least recently used; recent2 each conversation keeps its newest completion and its newest prompt's deepest boundary; any other value fails at start.").existed().checked(check_snap_retention),
+    row("snap_retention", Kind::Str, "", E, "crates/serving/src/worker.rs:383 (retention_from_env)", "Snapshot retention: unset or \"\" the model's default (recent2 on both models: Qwen4 builds since their first release, and Qwen3.8 builds since v1.1 (was lru)); lru least recently used; recent2 each session keeps its two newest snapshots, and sessions with a common beginning count as separate ones; any other value fails at start.").existed().checked(check_snap_retention),
     row("decode_page_swap", Kind::Bool, "true", E, "crates/serving/src/worker.rs:404 (decode_page_swap_from_env)", "A prefill-written copy of a cached block replaces a page the decode kernels wrote, so restores match; false keeps the old."),
     row("health_clean_rounds", int(1, 1_000_000_000), "100", E, "crates/serving/src/worker.rs:419 (health_clean_rounds_from_env)", "After any worker reset, /health's body says degraded until this many rounds have finished with no device error; 1 to 1,000,000,000."),
     row("cache_insert_check", Kind::Bool, "true", E, "crates/serving/src/worker.rs:342 (insert_check_from_env)", "A finished turn's pages and snapshot are scanned for non-finite values before the prefix cache takes them; false inserts them all unchecked."),
@@ -960,6 +961,8 @@ mod tests {
         ("vision_max_decoded_bytes", "4294967296"),
         ("vision_min_pixels", "65536"),
         ("vision_max_aspect", "200.0"),
+        // Added for v1.12: new. Before it the tower always queued one step beside a round.
+        ("vision_steps_per_round", "1"),
         ("lanes", "8"),
         ("snapshots", "16"),
         ("kv_tokens", "600000"),
@@ -1144,6 +1147,7 @@ mod tests {
         assert_eq!(d("prefill_first"), crate::worker::SERVER_PREFILL_FIRST.to_string());
         assert_eq!((w.prefill_first, w.prefill_rows_per_round), (true, 8192), "the library default is unchanged");
         assert_eq!(d("first_round_ahead"), w.first_round_ahead.to_string());
+        assert_eq!(d("vision_steps_per_round"), w.vision_steps_per_round.to_string());
         assert_eq!(d("pass_rows"), w.pass_rows.to_string());
         assert_eq!(w.admit_window, std::time::Duration::from_millis(default_of("admit_window_ms").parse().unwrap()));
         assert_eq!(d("nonspec_max_rows"), NONSPEC_MAX_ROWS.to_string());
@@ -1318,6 +1322,10 @@ mod tests {
     #[test]
     fn values_are_checked() {
         assert!(run(&["--lanes", "65"], &[], None).is_err());
+        assert!(run(&["--vision-steps-per-round", "4"], &[], None).is_ok());
+        for bad in ["0", "5", "1.5"] {
+            assert!(run(&["--vision-steps-per-round", bad], &[], None).is_err(), "{bad}");
+        }
         assert!(run(&["--port", "x"], &[], None).is_err());
         assert!(run(&["--round-rows", "56"], &[], None).is_err());
         assert!(run(&["--min-tier-rows", "32"], &[], None).is_err());

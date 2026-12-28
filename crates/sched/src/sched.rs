@@ -56,9 +56,10 @@ pub enum Retention {
     /// Least recently used first, for every kind of snapshot (the library default; the server's on Qwen3.8).
     #[default]
     Lru,
-    /// Each conversation (prefix-tree root) keeps its [`RECENT_KEEP`] most recent snapshot holders:
-    /// others' are evicted first ([`PrefixCache::evict_unprotected`]), and an admission evicts a
-    /// protected holder only for its deepest boundary.
+    /// Each session keeps its [`RECENT_KEEP`] most recent snapshot holders: others' are evicted first
+    /// ([`PrefixCache::evict_unprotected`]), and an admission evicts a protected holder only for its deepest
+    /// boundary. Prompts that begin alike and then part are sessions of their own; a finished turn may replace the
+    /// older holder of its own session ([`Scheduler::alloc_turn_snapshot`]).
     Recent2,
 }
 
@@ -377,6 +378,31 @@ impl Scheduler {
             }
         }
         self.snaps.alloc()
+    }
+
+    /// A snapshot slot for the finished turn in `lane`: as [`alloc_snapshot`](Self::alloc_snapshot), and when recent2
+    /// protects every cached snapshot, the oldest of the turn's own session, the shallowest among equals. The session's
+    /// snapshots are the cached ones and the boundaries this lane's prefill took, which are the newest and enter the
+    /// cache when the lane finishes. The last one is never taken: it is what the next prompt restores from when the
+    /// client does not send the reply back. Only below or beside a fork between prompts; a session alone under its root
+    /// block is not cached then, as before.
+    pub fn alloc_turn_snapshot(&mut self, lane: usize) -> Option<u32> {
+        let slot = self.alloc_snapshot();
+        if slot.is_some() || self.keep_turns || self.retention != Retention::Recent2 {
+            return slot;
+        }
+        let own = self.cache.own_holders(&self.prompts[lane])?;
+        let taken = &mut self.taken[lane];
+        if own.len() + taken.len() < RECENT_KEEP {
+            return None;
+        }
+        if let Some(&oldest) = own.last() {
+            self.cache.drop_holder(oldest, &mut self.pages, &mut self.snaps);
+            // None while a running prefill still copies from it.
+            return self.snaps.alloc();
+        }
+        let shallowest = (0..taken.len()).min_by_key(|&i| taken[i].0)?;
+        Some(taken.remove(shallowest).1)
     }
 
     /// A snapshot slot for lane `lane`'s completion or prompt end,
@@ -1743,7 +1769,7 @@ mod tests {
     ];
 
     /// Replays [`F1A_S8`] with `retention` and `slots` snapshot slots. Each finished turn caches its completion
-    /// (the prompt and the output it was fed) in a slot from `alloc_snapshot`, as the product's turn cache does
+    /// (the prompt and the output it was fed) in a slot from `alloc_turn_snapshot`, as the product's turn cache does
     /// without DGX_PROMPT_SNAP (worker.rs cache_turn); the next prompt never continues it.
     /// Returns, per follow-up turn: (restored, the deepest boundary of the session's previous prompt, F1A's
     /// measured cached_tokens). The page pool is large enough that only snapshot slots run short.
@@ -1775,7 +1801,7 @@ mod tests {
                 assert!(s.grow(lane, n + out_n).is_some(), "the page pool ran short (it is sized not to)");
                 let reply = prompt(5000 + 16 * g + turn as u32, out_n);
                 let committed: Vec<u32> = p.iter().chain(&reply[..out_n - 1]).copied().collect();
-                match s.alloc_snapshot() {
+                match s.alloc_turn_snapshot(lane) {
                     Some(snap) => s.finish_completion(&mut mb, lane, &committed, snap),
                     None => s.finish(&mut mb, lane),
                 }
@@ -1914,7 +1940,7 @@ mod tests {
             assert!(s.grow(lane, p.len() + out_n).is_some(), "the page pool ran short (it is sized not to)");
             let reply = prompt(5000 + 16 * g + t, out_n);
             let committed: Vec<u32> = p.iter().chain(&reply[..out_n - 1]).copied().collect();
-            match if tails { s.alloc_snapshot() } else { None } {
+            match if tails { s.alloc_turn_snapshot(lane) } else { None } {
                 Some(snap) => s.finish_completion(mb, lane, &committed, snap),
                 None => s.finish(mb, lane),
             }
@@ -2010,5 +2036,203 @@ mod tests {
         s.on_applied(mb.posted);
         s.cache.clear(&mut s.pages, &mut s.snaps);
         assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 4));
+    }
+
+    /// `n` tokens of session `seed`: 640 tokens that every session of the client sends, then its own.
+    fn client_prompt(seed: u32, n: usize) -> Vec<u32> {
+        prompt(60, 640).into_iter().chain(prompt(seed, n - 640)).collect()
+    }
+
+    /// Admits `p`, and caches the prompt alone when it finishes. Returns the restored tokens.
+    fn prompt_turn(s: &mut Scheduler, mb: &mut Mailbox, id: u64, p: &[u32]) -> usize {
+        let a = s.admit(id, p).unwrap();
+        if let Some(r) = a.restore_from {
+            s.restored(r);
+        }
+        if let Some((src, _)) = a.cow {
+            s.cow_done(src);
+        }
+        s.start(mb, a.lane, LaneParams::default());
+        s.finish(mb, a.lane);
+        s.on_applied(mb.posted);
+        a.restored
+    }
+
+    /// Sessions of one client share the first tokens of their prompts, so they lie under one root block. A long session
+    /// must give up its own oldest snapshot before the only one of the session beside it.
+    #[test]
+    fn recent2_protects_each_session_below_a_common_beginning() {
+        let mut s = Scheduler::with_lanes(Config { pages: 4000, pages_per_lane: 300, snapshots: 4 }, 2);
+        s.retention = Retention::Recent2;
+        let mut mb = Box::<Mailbox>::default();
+        // X holds one slot (2048), Y three (2048, 4096, 6144): the pool is full.
+        assert_eq!(prompt_turn(&mut s, &mut mb, 1, &client_prompt(61, 3000)), 0);
+        for (n, want) in [(3000, 0), (5000, 2048), (7100, 4096)] {
+            assert_eq!(prompt_turn(&mut s, &mut mb, 2, &client_prompt(62, n)), want, "Y at {n} tokens");
+        }
+        assert_eq!(s.snaps.free_count(), 0);
+        // Y's boundary at 8192 needs a slot.
+        assert_eq!(prompt_turn(&mut s, &mut mb, 2, &client_prompt(62, 9200)), 6144);
+        assert_eq!(prompt_turn(&mut s, &mut mb, 1, &client_prompt(61, 3500)), 2048, "X lost its only snapshot to Y");
+        assert_eq!(prompt_turn(&mut s, &mut mb, 2, &client_prompt(62, 9700)), 8192);
+        s.cache.clear(&mut s.pages, &mut s.snaps);
+        assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 4));
+    }
+
+    /// As `prompt_turn`, and caches the turn with a 101-token reply. Returns the restored tokens, the committed tokens
+    /// and whether the turn got a slot.
+    fn full_turn(s: &mut Scheduler, mb: &mut Mailbox, id: u64, p: &[u32]) -> (usize, Vec<u32>, bool) {
+        let a = s.admit(id, p).unwrap();
+        if let Some(r) = a.restore_from {
+            s.restored(r);
+        }
+        if let Some((src, _)) = a.cow {
+            s.cow_done(src);
+        }
+        s.start(mb, a.lane, LaneParams::default());
+        s.grow(a.lane, p.len() + 101).unwrap();
+        let committed: Vec<u32> = p.iter().copied().chain(prompt(900 + id as u32, 100)).collect();
+        let slot = s.alloc_turn_snapshot(a.lane);
+        match slot {
+            Some(snap) => s.finish_completion(mb, a.lane, &committed, snap),
+            None => s.finish(mb, a.lane),
+        }
+        s.on_applied(mb.posted);
+        (a.restored, committed, slot.is_some())
+    }
+
+    /// Every slot is protected by ended sessions of the client: a new session's first turn keeps its one boundary and is
+    /// not cached; its next turn replaces its own older snapshot, and no other session pays for the turn.
+    #[test]
+    fn a_finished_turn_replaces_its_own_sessions_older_snapshot() {
+        let mut s = Scheduler::with_lanes(Config { pages: 4000, pages_per_lane: 300, snapshots: 4 }, 2);
+        s.retention = Retention::Recent2;
+        let mut mb = Box::<Mailbox>::default();
+        for (id, seed) in [(1, 71), (2, 72)] {
+            assert!(full_turn(&mut s, &mut mb, id, &client_prompt(seed, 3000)).2);
+        }
+        assert_eq!((s.cache.snapshots(), s.snaps.free_count()), (4, 0));
+        // Its boundary at 2048 takes the oldest session's turn.
+        let (restored, _, cached) = full_turn(&mut s, &mut mb, 3, &client_prompt(73, 3000));
+        assert_eq!((restored, cached), (0, false), "the only snapshot of the session stays");
+        // Its boundary at 4096 takes the oldest session's last one, and the turn takes its own 2048.
+        let (restored, committed, cached) = full_turn(&mut s, &mut mb, 3, &client_prompt(73, 5000));
+        assert_eq!((restored, cached), (2048, true));
+        assert_eq!((s.cache.snapshots(), s.cache.completions()), (4, 2));
+        // The next prompt sends the reply back.
+        let next: Vec<u32> = committed.iter().copied().chain(prompt(74, 50)).collect();
+        assert_eq!(prompt_turn(&mut s, &mut mb, 3, &next), committed.len());
+        assert_eq!(prompt_turn(&mut s, &mut mb, 2, &client_prompt(72, 3500)), 2048, "the session beside it kept its own");
+        s.cache.clear(&mut s.pages, &mut s.snaps);
+        assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 4));
+    }
+
+    fn sixteen_slots() -> (Scheduler, Box<Mailbox>) {
+        let mut s = Scheduler::with_lanes(Config { pages: 4000, pages_per_lane: 300, snapshots: 16 }, 2);
+        s.retention = Retention::Recent2;
+        (s, Box::default())
+    }
+
+    /// `n` tokens of session `seed` of a client whose sessions share 5,189 tokens, two boundaries among them.
+    fn long_beginning(seed: u32, n: usize) -> Vec<u32> {
+        prompt(60, 5189).into_iter().chain(prompt(seed, n - 5189)).collect()
+    }
+
+    /// The end that an edit cuts off protects nothing, and the session goes on with its two newest snapshots. When the
+    /// old text comes back, both are sessions.
+    #[test]
+    fn an_edit_leaves_an_end_that_protects_nothing() {
+        let (mut s, mut mb) = sixteen_slots();
+        let old = prompt(81, 7000);
+        let new: Vec<u32> = old[..4500].iter().copied().chain(prompt(82, 3000)).collect();
+        full_turn(&mut s, &mut mb, 1, &old);
+        assert_eq!(s.cache.protected_of(&old, RECENT_KEEP), 2);
+        assert_eq!(full_turn(&mut s, &mut mb, 1, &new).0, 4096);
+        assert_eq!((s.cache.protected_of(&old, RECENT_KEEP), s.cache.protected_of(&new, RECENT_KEEP)), (0, 2));
+        let back: Vec<u32> = old.iter().copied().chain(prompt(83, 500)).collect();
+        assert_eq!(full_turn(&mut s, &mut mb, 1, &back).0, 6144);
+        assert_eq!((s.cache.protected_of(&back, RECENT_KEEP), s.cache.protected_of(&new, RECENT_KEEP)), (2, 2));
+        s.cache.clear(&mut s.pages, &mut s.snaps);
+        assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 16));
+    }
+
+    /// Sessions X, Y and Z of one client start one after the other, each after the turn of the one before. Y looks like
+    /// an edit of X. Z leaves at the same block, so all three are sessions from Z's admission on.
+    #[test]
+    fn sessions_that_start_one_after_the_other_are_all_protected() {
+        let (mut s, mut mb) = sixteen_slots();
+        let p = [91, 92, 93].map(|seed| long_beginning(seed, 7000));
+        let kept = |s: &Scheduler| [0, 1, 2].map(|i| s.cache.protected_of(&p[i], RECENT_KEEP));
+        assert_eq!(full_turn(&mut s, &mut mb, 1, &p[0]).0, 0);
+        assert_eq!(full_turn(&mut s, &mut mb, 2, &p[1]).0, 4096);
+        assert_eq!(kept(&s)[..2], [0, 2], "after Y's turn");
+        let a = s.admit(3, &p[2]).unwrap();
+        assert_eq!(kept(&s)[..2], [2, 2], "at Z's admission");
+        s.restored(a.restore_from.unwrap());
+        s.cancel(&mut mb, a.lane);
+        s.on_applied(mb.posted);
+        assert_eq!(full_turn(&mut s, &mut mb, 3, &p[2]).0, 4096);
+        assert_eq!(kept(&s), [2, 2, 2], "after Z's turn");
+        assert_eq!(full_turn(&mut s, &mut mb, 1, &long_beginning(91, 8000)).0, 6144);
+        assert_eq!(kept(&s), [2, 2, 2], "after X comes back");
+        s.cache.clear(&mut s.pages, &mut s.snaps);
+        assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 16));
+    }
+
+    /// Y starts while X's second turn runs: X's end counts again when that turn finishes.
+    #[test]
+    fn a_session_that_runs_beside_a_new_one_counts_when_it_finishes() {
+        let (mut s, mut mb) = sixteen_slots();
+        let (x, y) = (long_beginning(91, 8000), long_beginning(92, 7000));
+        full_turn(&mut s, &mut mb, 1, &x[..7000]);
+        let a = s.admit(1, &x).unwrap();
+        s.restored(a.restore_from.unwrap());
+        s.start(&mut mb, a.lane, LaneParams::default());
+        full_turn(&mut s, &mut mb, 2, &y);
+        assert_eq!((s.cache.protected_of(&x, RECENT_KEEP), s.cache.protected_of(&y, RECENT_KEEP)), (0, 2));
+        s.finish(&mut mb, a.lane);
+        s.on_applied(mb.posted);
+        assert_eq!((s.cache.protected_of(&x, RECENT_KEEP), s.cache.protected_of(&y, RECENT_KEEP)), (2, 2));
+        s.cache.clear(&mut s.pages, &mut s.snaps);
+        assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 16));
+    }
+
+    /// `n` tokens of session `seed` of a client whose sessions share 2,110 tokens, one boundary among them.
+    fn short_beginning(seed: u32, n: usize) -> Vec<u32> {
+        prompt(60, 2110).into_iter().chain(prompt(seed, n - 2110)).collect()
+    }
+
+    /// Eight sessions of two turns each, with two snapshots of their own each: as many as there are slots.
+    fn eight_long_sessions(s: &mut Scheduler, mb: &mut Mailbox) {
+        for n in [5000, 7000] {
+            for k in 0..8 {
+                full_turn(s, mb, k as u64, &short_beginning(100 + k, n));
+            }
+        }
+        assert_eq!(s.snaps.free_count(), 0);
+    }
+
+    /// A session replaces its history by a summary behind the text that all sessions share.
+    #[test]
+    fn a_compacted_session_restores_the_common_beginning() {
+        let (mut s, mut mb) = sixteen_slots();
+        eight_long_sessions(&mut s, &mut mb);
+        assert_eq!(full_turn(&mut s, &mut mb, 3, &short_beginning(203, 4500)).0, 2048);
+        assert_eq!(full_turn(&mut s, &mut mb, 3, &short_beginning(203, 6500)).0, 4096, "it goes on with its own");
+        s.cache.clear(&mut s.pages, &mut s.snaps);
+        assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 16));
+    }
+
+    /// Eight new sessions behind eight ended ones, with a short request of another client before each.
+    #[test]
+    fn new_sessions_restore_the_common_beginning_of_ended_ones() {
+        let (mut s, mut mb) = sixteen_slots();
+        eight_long_sessions(&mut s, &mut mb);
+        for k in 0..8 {
+            assert_eq!(full_turn(&mut s, &mut mb, 50 + k as u64, &prompt(300 + k, 900)).0, 0);
+            assert_eq!(full_turn(&mut s, &mut mb, 20 + k as u64, &short_beginning(120 + k, 5000)).0, 2048, "new session {k}");
+        }
+        s.cache.clear(&mut s.pages, &mut s.snaps);
+        assert_eq!((s.pages.free_count(), s.snaps.free_count()), (4000, 16));
     }
 }

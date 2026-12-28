@@ -42,6 +42,14 @@ fn admit_trace() -> bool {
     *ON.get_or_init(|| std::env::var_os("DGX_ADMIT_TRACE").is_some())
 }
 
+/// DGX_PICTURE_TRACE=1 (measurement only): the `[worker]` lines about pictures without the other ones of DGX_SERVE_DEBUG: a
+/// request that starts to wait for the vision tower, each picture that the tower is given, and a request whose pictures are
+/// all read. One thread writes them, so their order is the order of the events.
+fn picture_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| debug() || std::env::var_os("DGX_PICTURE_TRACE").is_some())
+}
+
 /// How long admission keeps backfilling later requests ahead of a front request that waits for KV pages.
 const BACKFILL_WINDOW: std::time::Duration = std::time::Duration::from_secs(crate::KV_BACKFILL_WINDOW_S);
 
@@ -148,6 +156,14 @@ macro_rules! dbg_line {
         }
     };
 }
+
+macro_rules! picture_line {
+    ($($a:tt)*) => {
+        if picture_trace() {
+            eprintln!("[worker] {}", format!($($a)*));
+        }
+    };
+}
 use crate::{Counts, Msg};
 
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +220,8 @@ pub struct WorkerConfig {
     /// by [`dgx_sched::quantum::Pacer`] (a QSA layer of a one-prompt pass is cut between selection groups to fit).
     /// One grant per finished round, never banked. 0: off, and `prefill_rows_per_round` decides.
     pub prefill_quantum_ms: f64,
+    /// Steps of the vision tower queued beside a decode round, in one batch, while a picture is read.
+    pub vision_steps_per_round: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,7 +255,7 @@ pub const SERVER_PREFILL_ROWS_PER_ROUND: usize = if dgx_shapes::IS_QWEN4 { 65536
 
 impl Default for WorkerConfig {
     fn default() -> Self {
-        Self { prefill_rows_per_round: 8192, prefill_first: true, pass_rows: 16384, spec: None, pack_admission: false, admit_window: std::time::Duration::from_millis(2), drain_at_pass: false, first_round_ahead: false, queue: QueueLimits::default(), real_vocab: dgx_engine::VOCAB, prefill_quantum_ms: 0.0 }
+        Self { prefill_rows_per_round: 8192, prefill_first: true, pass_rows: 16384, spec: None, pack_admission: false, admit_window: std::time::Duration::from_millis(2), drain_at_pass: false, first_round_ahead: false, queue: QueueLimits::default(), real_vocab: dgx_engine::VOCAB, prefill_quantum_ms: 0.0, vision_steps_per_round: 1 }
     }
 }
 
@@ -859,7 +877,11 @@ impl std::error::Error for ResetFailed {}
 
 pub(crate) fn run(mut eng: Gpu, vision: Option<crate::Vision>, rx: std_mpsc::Receiver<Msg>, counts: Arc<Counts>, cfg: WorkerConfig) -> anyhow::Result<()> {
     let eyes = match vision {
-        Some(v) => Some(Eyes { sight: Sight::new(eng.options().max_ctx, v.index, v.patches)?, gpu: GpuTower::new(v.tower) }),
+        Some(v) => {
+            let mut sight = Sight::new(eng.options().max_ctx, v.index, v.patches)?;
+            sight.steps_per_round = cfg.vision_steps_per_round;
+            Some(Eyes { sight, gpu: GpuTower::new(v.tower) })
+        }
         None => None,
     };
     counts.robust.set_clean_rounds(health_clean_rounds_from_env()?);
@@ -1264,7 +1286,7 @@ impl Worker {
             }
         }
         if req.media.as_ref().is_some_and(|m| !m.ready()) {
-            dbg_line!("req {id} waits for the vision tower");
+            picture_line!("req {id} waits for the vision tower");
             self.seeing.push_back(req);
             return None;
         }
@@ -1315,7 +1337,11 @@ impl Worker {
         let Some(eyes) = self.eyes.as_mut() else { anyhow::bail!("a request waits for a vision tower that does not exist") };
         let (sight, mut tower) = eyes.split(&self.eng);
         let mut queue: Vec<(RequestId, &mut ReqMedia)> = self.seeing.iter_mut().filter_map(|r| Some((r.id, &mut **r.media.as_mut()?))).collect();
-        match sight.advance(&mut queue, &mut tower, idle)? {
+        let seen = sight.advance(&mut queue, &mut tower, idle)?;
+        if let Some(b) = sight.began.take() {
+            picture_line!("req {} gives the vision tower a picture of {} steps, in a {} turn", b.req, b.steps, if b.large { "large" } else { "small" });
+        }
+        match seen {
             Seen::Going => {}
             Seen::Failed(id, why) => {
                 if let Some(i) = self.seeing.iter().position(|r| r.id == id) {
@@ -1332,7 +1358,7 @@ impl Worker {
         }
         while let Some(i) = self.seeing.iter().position(|r| r.media.as_ref().is_none_or(|m| m.ready())) {
             let r = self.seeing.remove(i).unwrap();
-            dbg_line!("req {} has its pictures", r.id);
+            picture_line!("req {} has its pictures", r.id);
             self.waiting.push_back(r);
         }
         Ok(())
@@ -2551,7 +2577,7 @@ impl Worker {
         // cache). With it, the lane's own shallowest prefill slot comes before eviction, else the
         // only cached snapshot of a 32K+ prompt, its prompt end, would be evicted to cache the turn. That also
         // caches turns of prompts that fill the pool, within the opt-in only.
-        let slot = if self.prompt_snap { self.sched.alloc_snapshot_for(lane) } else { self.sched.alloc_snapshot() };
+        let slot = if self.prompt_snap { self.sched.alloc_snapshot_for(lane) } else { self.sched.alloc_turn_snapshot(lane) };
         let Some(snap) = slot else { return Ok(false) };
         if let Err(e) = self.eng.fold_lane(lane, replay).and_then(|()| self.eng.save_snapshot(lane, snap as usize)) {
             self.sched.snaps.release(snap);

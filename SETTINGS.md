@@ -50,10 +50,10 @@ it prints nothing. `dgxer doctor` uses it.
 At startup the server prints one line before any other:
 
 ```text
-dgx-serve-cuda: config: 99 settings, M non-default: name=value ...
+dgx-serve-cuda: config: 100 settings, M non-default: name=value ...
 ```
 
-With no changes the line reads `config: 99 settings, 0 non-default`. The API key is shown as `<set>`. Every
+With no changes the line reads `config: 100 settings, 0 non-default`. The API key is shown as `<set>`. Every
 other startup line is unchanged at defaults, so scripts that match them keep working: the round
 config line, the prefill mode line, kv reservation, prompt-end snapshots and the http line. Since v1.7 a `kv renewal`
 line follows kv reservation: it names the renewal chunk and the 60 s backfill window (see `reserve_max_new`); a request
@@ -264,6 +264,7 @@ Columns:
 | `vision_max_decoded_bytes` | `--vision-max-decoded-bytes` | `4294967296` | binary | new | Most bytes of pixels that one request's images may take together, at 3 bytes a pixel (4 GiB). Over it, HTTP 400. The number of image tokens has no limit but the context. | dgx-serve-cuda.rs |
 | `vision_min_pixels` | `--vision-min-pixels` | `65536` | env | new | Smallest resized image in pixels (the preprocessor's min_pixels). Smaller images are scaled up. | crates/server/src/vision.rs |
 | `vision_max_aspect` | `--vision-max-aspect` | `200.0` | env | new | Largest accepted ratio of an image's long side to its short side. | crates/server/src/vision.rs |
+| `vision_steps_per_round` | `--vision-steps-per-round` | `1` | binary | new | Steps of the vision tower queued beside each decode round while a picture is read, 1 to 4. More steps read a picture sooner and slow running answers meanwhile. It has no effect while no answer runs and no prompt is read: the tower then has the GPU to itself. | dgx-serve-cuda.rs |
 
 ### Scheduler and admission
 
@@ -284,7 +285,7 @@ Columns:
 | `default_lanes` | `--default-lanes` | `6` | env | new | Lanes of `LaneTable::new` and `Scheduler::new`. A library default only: the server passes `lanes`. | crates/sched/src/lane.rs |
 | `turn_cache` | `--turn-cache`, `--no-turn-cache` | `true` | env | existing | Cache a finished turn's state as a completion, for the conversation's next request. | crates/serving/src/worker.rs |
 | `prompt_snap` | `--prompt-snap`, `--no-prompt-snap` | `false` | env | existing | Cache each prompt's end state, and turn on keep-turns eviction. | crates/serving/src/worker.rs |
-| `snap_retention` | `--snap-retention` | (unset) | env | existing | Snapshot retention. Unset or `""` is the model's default: `recent2` on both models (Qwen4 builds and, since v1.1, Qwen3.8; `lru` before). `lru`: least recently used. `recent2`: each conversation keeps its newest completion and its newest prompt's deepest boundary. Any other value fails at start. `prompt_snap` takes precedence. Logged at boot as `snapshot retention Lru` or `Recent2`. | crates/serving/src/worker.rs |
+| `snap_retention` | `--snap-retention` | (unset) | env | existing | Snapshot retention. Unset or `""` is the model's default: `recent2` on both models (Qwen4 builds and, since v1.1, Qwen3.8; `lru` before). `lru`: least recently used. `recent2`: each session keeps its two newest snapshots, and sessions with a common beginning count as separate ones. Any other value fails at start. `prompt_snap` takes precedence. Logged at boot as `snapshot retention Lru` or `Recent2`. | crates/serving/src/worker.rs |
 | `decode_page_swap` | `--decode-page-swap`, `--no-decode-page-swap` | `true` | env | new | A prefill-written copy of a cached block replaces a page the decode kernels wrote (a prompt's last row, or a completion's rows), so a restore reads the KV a cold prefill writes. False keeps the first page, as before this setting. Logged at boot as `decode page swap on` or `off`. | crates/serving/src/worker.rs |
 | `health_clean_rounds` | `--health-clean-rounds` | `100` | env | new | After a worker reset (a device error with no lane to blame), `/health` answers 200 with `degraded: worker reset at <time>, <reason>` until this many rounds have finished with no device error, 1 to 1,000,000,000. A malformed value stops the server at start. | crates/serving/src/worker.rs |
 | `cache_insert_check` | `--cache-insert-check`, `--no-cache-insert-check` | `true` | env | new | Before the prefix cache takes a finished turn, one kernel scans its KV pages and snapshot for NaN or infinity, on the stream with no wait; the lane's pages stay held until the answer, and a follow-up of that conversation waits for it rather than prefill cold. A hit keeps the turn out of the cache (a log line and `dgx_nonfinite_cache_rejects_total`). False caches unchecked, as before this setting. Logged at boot as `cache insert check on` or `off`. With `prompt_snap`, the prompt-end snapshot goes through the same check (counted in `dgx_prompt_snap_skipped_total{reason}` when not cached), and the lane is freed only after that check answers. | crates/serving/src/worker.rs |
@@ -372,6 +373,7 @@ file does not accept them, and `--print-config` does not list them:
 
 - `DGX_SERVE_DEBUG`
 - `DGX_KV_TRACE`
+- `DGX_PICTURE_TRACE`
 - `DGX_SERVE_ROUND_TRACE`
 - `DGX_ROUND_DEBUG`
 - `DGX_ROUND_PAD_MIN`
