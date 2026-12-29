@@ -224,7 +224,7 @@ pub static SETTINGS: &[Setting] = &[
     row("lanes", int(1, 64), "8", B, "crates/serving/src/bin/dgx-serve-cuda.rs:107 (main)", "Concurrent sequences (at most MAX_LANES, 64)."),
     row("snapshots", int(0, BIG), "16", B, "crates/serving/src/bin/dgx-serve-cuda.rs:108 (main)", "Prefix-cache snapshot slots (about 59 MB each)."),
     row("kv_tokens", int(0, BIG), "600000", B, "crates/serving/src/bin/dgx-serve-cuda.rs:109 (main)", "KV page pool shared by the lanes, in tokens (at least one lane's context)."),
-    row("pass_rows", int(1, BIG), "16384", B, "crates/serving/src/bin/dgx-serve-cuda.rs:115 (main)", "Most prompt rows in one layer-major prefill pass."),
+    row("pass_rows", int(dgx_sched::SNAP_EVERY as i64, BIG), "16384", B, "crates/serving/src/bin/dgx-serve-cuda.rs:115 (main)", "Most prompt rows in one layer-major prefill pass, at least 2048."),
     row("prefill_rows_per_round", int(0, BIG), if dgx_shapes::IS_QWEN4 { "65536" } else { "8192" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:113 (main)", "With prefill_first off: prefill row-layers per decode round. Default 65536 on Qwen4 builds, 8192 on Qwen3.8 (worker.rs SERVER_PREFILL_ROWS_PER_ROUND)."),
     row("prefill_first", Kind::Bool, if dgx_shapes::IS_QWEN4 { "false" } else { "true" }, B, "crates/serving/src/bin/dgx-serve-cuda.rs:114 (main)", "A prompt's passes run to their end while lanes decode; false interleaves them with rounds. Default false on Qwen4 builds (interleaved), true on Qwen3.8 (worker.rs SERVER_PREFILL_FIRST).").with_aliases(&[Alias { flag: "--prefill-interleave", value: Some("false") }]),
     row("pack_admission", Kind::Bool, "true", B, "crates/serving/src/bin/dgx-serve-cuda.rs:112 (main)", "Prefill prompts that arrive together in one packed pass (speculative rounds only)."),
@@ -1326,6 +1326,9 @@ mod tests {
         for bad in ["0", "5", "1.5"] {
             assert!(run(&["--vision-steps-per-round", bad], &[], None).is_err(), "{bad}");
         }
+        // The first pass of a longer prompt ends at a multiple of this, so a smaller one could read nothing.
+        assert!(run(&["--pass-rows", "2047"], &[], None).is_err());
+        assert!(run(&["--pass-rows", "2048"], &[], None).is_ok());
         assert!(run(&["--port", "x"], &[], None).is_err());
         assert!(run(&["--round-rows", "56"], &[], None).is_err());
         assert!(run(&["--min-tier-rows", "32"], &[], None).is_err());

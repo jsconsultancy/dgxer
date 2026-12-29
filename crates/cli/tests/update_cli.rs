@@ -31,9 +31,12 @@ fn before_v1_11(new: &str) -> String {
     t
 }
 
-fn sh(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    Command::new("chmod").arg("+x").arg(path).status().unwrap();
+/// Writes an executable file. Another process makes it: a write handle that a parallel test's child inherits would make the file busy.
+fn sh(p: &Path, text: &str) {
+    let t = p.with_extension("text");
+    std::fs::write(&t, text).unwrap();
+    let o = Command::new("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
+    assert!(o.success(), "{}", p.display());
 }
 
 struct Fake {
@@ -100,9 +103,18 @@ impl Fake {
     }
 
     fn dgxer(&self, args: &[&str]) -> Output {
+        self.dgxer_env(args, "DGX_API_KEY", None)
+    }
+
+    /// [`dgxer`](Self::dgxer) with the variable `name` set to `value`, or without it.
+    fn dgxer_env(&self, args: &[&str], name: &str, value: Option<&str>) -> Output {
         let path = format!("{}:{}", self.d.join("fakebin").display(), std::env::var("PATH").unwrap());
-        Command::new(env!("CARGO_BIN_EXE_dgxer"))
-            .args(args)
+        let mut c = Command::new(env!("CARGO_BIN_EXE_dgxer"));
+        match value {
+            Some(v) => c.env(name, v),
+            None => c.env_remove(name),
+        };
+        c.args(args)
             .current_dir(&self.d)
             .env("PATH", path)
             .env("HOME", self.d.join("home"))
@@ -134,7 +146,12 @@ fn text(o: &Output) -> (String, String) {
 
 /// A `sleep` standing in for a running server, with a run record for `recipe`.
 fn fake_server(f: &Fake, recipe: &str, args: Option<&[&str]>) -> std::process::Child {
-    let child = Command::new("sleep").arg("60").spawn().unwrap();
+    fake_server_env(f, recipe, args, &[])
+}
+
+/// The same, with variables in its environment. Its record is one of a release before v1.12.2: it does not name them.
+fn fake_server_env(f: &Fake, recipe: &str, args: Option<&[&str]>, vars: &[(&str, &str)]) -> std::process::Child {
+    let child = Command::new("sleep").arg("60").env_remove("DGX_API_KEY").env_remove("DGX_API_KEY_FILE").envs(vars.iter().copied()).spawn().unwrap();
     let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
     let mut rec = serde_json::json!({
         "recipe": recipe, "pid": child.id(), "exe": exe.display().to_string(), "host": "127.0.0.1", "port": 1,
@@ -244,6 +261,67 @@ fn restart_stops_the_servers_and_starts_them_again_with_their_arguments() {
     assert!(out.contains("b: started before v1.5, so its arguments were not recorded: start it again with dgxer start"), "{out}");
 }
 
+/// A server whose key came from the environment comes back with it or not at all: without the variable, nothing stops.
+#[test]
+fn restart_needs_the_variable_that_gave_the_server_its_key() {
+    let f = Fake::new("envkey");
+    let mut a = fake_server(&f, "a", Some(&["start", "--recipe", "qwen4"]));
+    let path = f.d.join("state/dgxer/run/a.json");
+    let mut rec: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    rec["key_from"] = "DGX_API_KEY".into();
+    std::fs::write(&path, rec.to_string()).unwrap();
+    let args = ["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"];
+    for value in [None, Some(" ")] {
+        let o = f.dgxer_env(&args, "DGX_API_KEY", value);
+        let (out, err) = text(&o);
+        assert!(!o.status.success(), "{out}");
+        assert!(err.contains("the a server got its API key from the environment variable DGX_API_KEY, which this shell does not have"), "{err}");
+        assert!(a.try_wait().unwrap().is_none() && path.exists(), "the server still runs");
+        assert!(!f.calls().contains("installer"), "{}", f.calls());
+    }
+    let o = f.dgxer_env(&args, "DGX_API_KEY", Some("zebra-4711"));
+    let (out, err) = text(&o);
+    let _ = a.wait();
+    assert!(o.status.success(), "{out}\n{err}");
+    assert!(f.calls().contains("bin-dgxer start --recipe qwen4 --detach\n"), "{}", f.calls());
+    assert!(!out.contains("zebra") && !err.contains("zebra"), "{out}{err}");
+}
+
+/// A record from before v1.12.2 does not name the variable: the running server's environment does.
+#[test]
+fn restart_asks_the_server_itself_when_its_record_does_not_name_the_variable() {
+    let f = Fake::new("oldkey");
+    let args = ["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"];
+    let mut a = fake_server_env(&f, "a", Some(&["start", "--recipe", "qwen4"]), &[("DGX_API_KEY", "zebra-4711")]);
+    let o = f.dgxer(&args);
+    let (out, err) = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(err.contains("the a server got its API key from the environment variable DGX_API_KEY, which this shell does not have"), "{err}");
+    assert!(a.try_wait().unwrap().is_none(), "the server still runs");
+    assert!(!out.contains("zebra") && !err.contains("zebra"), "{out}{err}");
+    // A record that says that no variable gave the key counts, whatever else the server's environment has.
+    let path = f.d.join("state/dgxer/run/a.json");
+    let mut rec: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    rec["key_from"] = "".into();
+    std::fs::write(&path, rec.to_string()).unwrap();
+    let o = f.dgxer(&args);
+    let _ = a.wait();
+    assert!(o.status.success(), "{:?}", text(&o));
+}
+
+/// Arguments of an older record that name no setting are neither printed nor used.
+#[test]
+fn restart_does_not_repeat_a_name_that_is_none() {
+    let f = Fake::new("oldname");
+    let mut a = fake_server(&f, "a", Some(&["start", "--recipe", "qwen4", "--set", "# x\napi_key=\"zebra-4711\""]));
+    let o = f.dgxer(&["update", "--prefix", &f.p(), "--version", "v1.5", "--restart"]);
+    let (out, err) = text(&o);
+    let _ = a.wait();
+    assert!(o.status.success(), "{out}\n{err}");
+    assert!(out.contains("start it again with dgxer start") && !f.calls().contains("bin-dgxer start"), "{out}\n{}", f.calls());
+    assert!(!out.contains("zebra") && !err.contains("zebra"), "{out}{err}");
+}
+
 /// A free TCP port on 127.0.0.1 (bound, then released).
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -266,7 +344,7 @@ fn a_run_record_keeps_argv_only_never_the_api_key() {
     // A serve binary that answers --settings-json with its model and --print-config with an address, and otherwise
     // sleeps (it never answers /health).
     let bin = f.d.join("serve");
-    sh(&bin, &format!("#!/bin/sh\n[ \"$1\" = --settings-json ] && {{ echo '{{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}}'; exit 0; }}\nfor a in \"$@\"; do [ \"$a\" = --print-config ] && {{ echo 'host = 127.0.0.1 # default'; echo 'port = {port} # file'; exit 0; }}; done\nexec sleep 30\n"));
+    sh(&bin, &format!("#!/bin/sh\n[ \"$1\" = --settings-json ] && {{ echo '{{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}}'; exit 0; }}\nfor a in \"$@\"; do [ \"$a\" = --print-config ] && {{ echo 'host = 127.0.0.1 # default'; echo 'port = {port} # file'; echo '# api_key_file = (unset) # default'; echo '# api_key = <set> # env DGX_API_KEY'; exit 0; }}; done\nexec sleep 30\n"));
     // In the foreground: dgxer writes the record under its own pid, then becomes the "server" (exec), so the record
     // stays while it runs. (A --detach start would drop it: the script's pid runs sleep, not the recorded binary.)
     let argv = ["start", "--set", &format!("prepare.out={}", w.display()), "--serve-bin", &bin.display().to_string(), "--set", &format!("api_key_file={}", key.display())]
@@ -300,6 +378,7 @@ fn a_run_record_keeps_argv_only_never_the_api_key() {
     let v: serde_json::Value = serde_json::from_str(&rec).unwrap();
     assert_eq!(v["args"], serde_json::json!(argv));
     assert_eq!(v["cwd"], serde_json::json!(f.d.display().to_string()));
+    assert_eq!(v["key_from"], "DGX_API_KEY", "the variable's name, for a restart");
     assert!(!rec.contains("KEY-CONTENT-7f3a") && !rec.contains("ENV-KEY-91c2"), "{rec}");
 }
 

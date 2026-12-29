@@ -6,7 +6,7 @@
 //! tables that stage reads, sorted, then the stage's extra inputs. `build` reads `[model].family` and `[build]`;
 //! `prepare` reads `[model]` and `[prepare]`; `start` reads `[serve]`.
 
-use crate::recipe::{Resolved, revision_group, value_text};
+use crate::recipe::{Resolved, revision_group, shown_value, value_text};
 use crate::sha256::sha256_hex;
 use anyhow::Result;
 use toml::{Table, Value};
@@ -40,7 +40,7 @@ pub fn stage_text(r: &Resolved, stage: &str) -> String {
                 lines.push(format!("{section}.{k} = {old:?}"));
                 continue;
             }
-            lines.push(format!("{section}.{k} = {}", value_text(v)));
+            lines.push(format!("{section}.{k} = {}", value_text(&shown_value(section, k, v))));
         }
     }
     lines.sort();
@@ -100,7 +100,7 @@ pub fn lock_text(r: &Resolved, inputs: &Inputs) -> Result<String> {
         if section == "recipe" {
             continue;
         }
-        let t: Table = keys.iter().map(|(k, (v, _))| (k.clone(), v.clone())).collect();
+        let t: Table = keys.iter().map(|(k, (v, _))| (k.clone(), shown_value(section, k, v))).collect();
         resolved.insert(section.clone(), Value::Table(t));
     }
     lock.insert("resolved".into(), Value::Table(resolved));

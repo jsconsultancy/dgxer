@@ -236,7 +236,9 @@ impl Tty {
         }
     }
 
+    /// A question is drawn before the terminal is switched, and the switch drops what was typed before: give it that moment.
     fn send(&mut self, keys: &str) {
+        std::thread::sleep(Duration::from_millis(100));
         self.master.write_all(keys.as_bytes()).unwrap();
     }
 

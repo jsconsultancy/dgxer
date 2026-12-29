@@ -11,6 +11,14 @@ fn repo() -> PathBuf {
 }
 
 /// A scratch directory for XDG_STATE_HOME, XDG_CONFIG_HOME and the working directory (not a source tree).
+/// Writes an executable file. Another process makes it: a write handle that a parallel test's child inherits would make the file busy.
+fn program(p: &Path, text: &str) {
+    let t = p.with_extension("text");
+    std::fs::write(&t, text).unwrap();
+    let o = Command::new("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
+    assert!(o.success(), "{}", p.display());
+}
+
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("dgxer-native-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -66,9 +74,7 @@ echo "fake docker: unexpected: $*" >&2; exit 9
         f = f.display()
     );
     let p = bin.join("docker");
-    std::fs::write(&p, script).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&p, &script);
     f
 }
 
@@ -543,9 +549,7 @@ fn start_refuses_a_serve_binary_of_the_other_model() {
     std::fs::create_dir_all(&w).unwrap();
     std::fs::write(w.join("weights.env"), format!("MODEL_HOST={0}/hub\nMODEL_REV=8e5a3e908c39c939720386f56dccabdcc4da79d1\nPACKED={0}/w/p.dgxw\n", d.display())).unwrap();
     let bin = d.join("dgx-serve-cuda");
-    std::fs::write(&bin, "#!/bin/sh\necho '{\"version\": 1, \"family\": \"qwen38\", \"settings\": []}'\n").unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&bin, "#!/bin/sh\necho '{\"version\": 1, \"family\": \"qwen38\", \"settings\": []}'\n");
     let o = dgxer(&d, &["start", "--set", &format!("prepare.out={}", w.display()), "--set", "api_key_file=unset", "--serve-bin", bin.to_str().unwrap()]);
     let (_, err) = text(&o);
     assert!(!o.status.success());
@@ -660,9 +664,7 @@ fn a_server_is_one_under_both_names() {
     std::fs::write(w.join("weights.env"), format!("MODEL_HOST={0}/hub\nMODEL_REV=8e5a3e908c39c939720386f56dccabdcc4da79d1\nPACKED={0}/w/p.dgxw\n", d.display())).unwrap();
     std::fs::write(w.join("p.dgxw"), "").unwrap();
     let bin = d.join("dgx-serve-cuda");
-    std::fs::write(&bin, "#!/bin/sh\necho '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}'\n").unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&bin, "#!/bin/sh\necho '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}'\n");
     let mut child = Command::new("sleep").arg("60").spawn().unwrap();
     let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
     // The record that a release from before the new names wrote.
@@ -707,9 +709,7 @@ fn a_native_start_under_the_new_name_writes_files_with_the_old_one() {
     std::fs::write(w.join("p.dgxw"), "").unwrap();
     // A server that ends at once, so a start in the foreground leaves its record, and one in the background its log.
     let bin = d.join("dgx-serve-cuda");
-    std::fs::write(&bin, "#!/bin/sh\ncase \"$*\" in\n*--settings-json*) echo '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}' ;;\n*--print-config*) echo 'port = 1 # default' ;;\nesac\n").unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&bin, "#!/bin/sh\ncase \"$*\" in\n*--settings-json*) echo '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}' ;;\n*--print-config*) echo 'port = 1 # default' ;;\nesac\n");
     let files = |d: &Path| {
         let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         v.sort();
@@ -730,6 +730,106 @@ fn a_native_start_under_the_new_name_writes_files_with_the_old_one() {
     // The service unit, too.
     let unit = text(&dgxer(&d, &["service", "--recipe", "qwen4-nvfp4"])).0;
     assert!(unit.contains(" start --foreground --recipe qwen4\n") && unit.contains(" stop --recipe qwen4\n"), "{unit}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An API key in a recipe or in `--set` reaches the server's settings file and nothing else: no output shows it, the lock
+/// file does not hold it, and only its owner can read a file that does.
+#[test]
+fn an_inline_api_key_is_shown_nowhere_and_kept_in_private_files() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const KEY: &str = "zebra-4711-quartz";
+    let d = scratch("secret");
+    let w = d.join("w");
+    std::fs::create_dir_all(&w).unwrap();
+    std::fs::write(w.join("weights.env"), format!("MODEL_HOST={0}/hub\nMODEL_REV=00b1f612ea8c24739c2fc38d010d92ce54349e22\nPACKED={0}/w/p.dgxw\n", d.display())).unwrap();
+    std::fs::write(w.join("p.dgxw"), "").unwrap();
+    // A server that notes the rights of the settings file it is given, and whether the key is in it.
+    let (bin, seen) = (d.join("dgx-serve-cuda"), d.join("seen"));
+    let body = "case \"$*\" in\n*--settings-json*) echo '{\"version\": 1, \"family\": \"qwen4\", \"settings\": []}'; exit ;;\n*--print-config*) echo 'port = 1 # default' ;;\nesac";
+    program(&bin, &format!("#!/bin/sh\n{body}\necho \"$(stat -c %a \"$2\") $(grep -c {KEY} \"$2\")\" >> {}\n", seen.display()));
+    let own = d.join("config/dgxer/recipes");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("mine.toml"), format!("[recipe]\nname = \"mine\"\nextends = \"qwen4\"\n[prepare]\nout = \"{}\"\n[serve]\napi_key = \"{KEY}\" # {KEY}\napi_key_file = \"unset\"\n", w.display())).unwrap();
+    std::fs::write(own.join("other.toml"), format!("[recipe]\nname = \"other\"\nextends = \"mine\"\n[serve]\napi_key = \"{KEY}-2\"\n")).unwrap();
+    // The settings file of an earlier start, readable for everybody.
+    let toml = w.join("mine.serve.toml");
+    std::fs::write(&toml, "lanes = 1\n".repeat(200)).unwrap();
+    std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (serve, set, out) = (bin.to_str().unwrap(), format!("api_key={KEY}"), format!("prepare.out={}", w.display()));
+    let by_set = ["--recipe", "qwen4", "--set", &out, "--set", "api_key_file=unset", "--set", &set, "--serve-bin", serve];
+    let cases: Vec<(Vec<&str>, bool)> = vec![
+        (vec!["start", "--recipe", "mine", "--serve-bin", serve], true),
+        ([&["start"][..], &by_set].concat(), true),
+        (vec!["start", "--recipe", "mine", "--dry-run"], true),
+        ([&["start", "--dry-run"][..], &by_set].concat(), true),
+        (vec!["start", "--recipe", "mine", "--dry-run", "--backend", "container", "--image", "dgxer:t"], true),
+        (vec!["recipe", "show", "mine"], true),
+        (vec!["recipe", "show", "mine", "--json"], true),
+        (vec!["recipe", "show", "mine", "--resolved", "--origin"], true),
+        (vec!["recipe", "show", "mine", "--resolved", "--json", "--origin"], true),
+        (vec!["recipe", "show", "mine", "--resolved", "--json"], true),
+        (vec!["recipe", "diff", "mine", "other"], true),
+        (vec!["recipe", "lock", "mine"], true),
+        (vec!["recipe", "validate", "mine", "--no-binary"], true),
+        (vec!["status", "--recipe", "mine"], true),
+        (vec!["start", "--recipe", "mine", "--set", "servr.api_key=zebra-4711-quartz"], false),
+    ];
+    for (args, good) in &cases {
+        let o = dgxer(&d, args);
+        let (out, err) = text(&o);
+        assert_eq!(o.status.success(), *good, "{args:?}: {out}{err}");
+        assert!(!out.contains(KEY) && !err.contains(KEY), "{args:?} shows the key: {out}{err}");
+    }
+    let diff = text(&dgxer(&d, &["recipe", "diff", "mine", "other"])).0;
+    assert!(diff.contains("serve.api_key: mine (set, not shown) | other (set, not shown)"), "a difference is still named: {diff}");
+    let half = text(&dgxer(&d, &["recipe", "diff", "qwen4", "mine"])).0;
+    assert!(half.contains("serve.api_key: qwen4-nvfp4 (unset) | mine (set, not shown)") || half.contains("serve.api_key: qwen4 (unset) | mine (set, not shown)"), "{half}");
+    // Whoever saves what an output shows has these words for a key: such a file is for its owner alone, too.
+    std::fs::write(own.join("words.toml"), format!("[recipe]\nname = \"words\"\nextends = \"qwen4\"\n[prepare]\nout = \"{}\"\n[serve]\napi_key = \"(set, not shown)\"\napi_key_file = \"unset\"\n", w.display())).unwrap();
+    let o = dgxer(&d, &["start", "--recipe", "words", "--serve-bin", serve]);
+    assert!(o.status.success(), "{:?}", text(&o));
+    assert_eq!(std::fs::metadata(w.join("words.serve.toml")).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::write(&seen, std::fs::read_to_string(&seen).unwrap().replace("600 0\n", "")).unwrap();
+    // The server got the key, each time from a file for its owner alone: the settings check and the start of both starts.
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "600 1\n".repeat(4));
+    assert!(!std::fs::read_to_string(&toml).unwrap().contains("lanes = 1\nlanes"), "nothing of the earlier file is left");
+    let mut holders = Vec::new();
+    for dir in [&w, &d.join("state/dgxer/run")] {
+        for e in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()) {
+            if String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).contains(KEY) {
+                assert_eq!(e.metadata().unwrap().permissions().mode() & 0o777, 0o600, "{:?}", e.path());
+                holders.push(e.file_name().into_string().unwrap());
+            }
+        }
+    }
+    holders.sort();
+    assert_eq!(holders, ["mine.serve.toml", "qwen4.serve.toml"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The server drops the spaces around a setting's name, so such a name would be the secret without looking like it here.
+/// It is refused, and the message does not hold the value.
+#[test]
+fn a_setting_name_with_other_characters_is_refused_without_its_value() {
+    const KEY: &str = "zebra-4711-quartz";
+    let d = scratch("spelled");
+    let own = d.join("config/dgxer/recipes");
+    std::fs::create_dir_all(&own).unwrap();
+    for lhs in ["serve. api_key", " serve. api_key ", "api-key", "serve.API_KEY", "serve.\tapi_key"] {
+        let o = dgxer(&d, &["start", "--dry-run", "--recipe", "qwen4", "--set", &format!("{lhs}={KEY}")]);
+        let (out, err) = text(&o);
+        assert!(!o.status.success() && err.contains("is not a setting name"), "{lhs:?}: {out}{err}");
+        assert!(!out.contains(KEY) && !err.contains(KEY), "{lhs:?} shows the key: {out}{err}");
+    }
+    let o = dgxer(&d, &["start", "--dry-run", "--recipe", "qwen4", "--set", " serve.lanes =4"]);
+    assert!(o.status.success() && text(&o).0.contains("lanes = 4\n"), "spaces around the whole name are taken off: {:?}", text(&o));
+    std::fs::write(own.join("mine.toml"), format!("[recipe]\nname = \"mine\"\nextends = \"qwen4\"\n[serve]\n\"api_key \" = \"{KEY}\"\n")).unwrap();
+    for args in [&["recipe", "show", "mine"][..], &["recipe", "show", "mine", "--resolved"], &["start", "--dry-run", "--recipe", "mine"], &["recipe", "list"]] {
+        let (out, err) = text(&dgxer(&d, args));
+        assert!(err.contains("serve.\"api_key \" is not a setting name"), "{args:?}: {out}{err}");
+        assert!(!out.contains(KEY) && !err.contains(KEY), "{args:?} shows the key: {out}{err}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

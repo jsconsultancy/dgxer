@@ -13,10 +13,11 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dgx_cli::native::{self, Level, Liveness, RunRecord, Stopped};
 use dgx_cli::plan::{self, Backend, Cmd as PlanCmd, Context};
-use dgx_cli::recipe::{Origin, RecipeFile, Resolved, SECTIONS, stage_of, value_text};
+use dgx_cli::recipe::{Origin, RecipeFile, Resolved, SECTIONS, is_secret, shown_table, shown_value, stage_of, value_text};
+use dgx_cli::report::{self, HIDDEN};
 use dgx_cli::settings::Tool;
 use dgx_cli::store::{BUILTIN, DEFAULT_RECIPE, RENAMED_IN, Store, builtin_key, names, user_dir};
-use dgx_cli::{aligned, clients, lock, report, service, settings, setup, syscheck, update};
+use dgx_cli::{aligned, clients, lock, service, settings, setup, syscheck, update};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -439,7 +440,9 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                     if let Some(head) = t.get_mut("recipe").and_then(toml::Value::as_table_mut) {
                         head.insert("display_name".into(), st.names.shown(&f.name).into());
                     }
-                    println!("{}", serde_json::to_string_pretty(&t)?);
+                    println!("{}", serde_json::to_string_pretty(&shown_table(&t).unwrap_or(t))?);
+                } else if let Some(t) = shown_table(&f.table) {
+                    print!("# {}, without its comments: it holds a secret, which is not shown\n{}", f.from, toml::to_string(&t)?);
                 } else {
                     print!("{text}");
                 }
@@ -451,7 +454,7 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                 for (section, keys) in &r.tables {
                     let mut t = serde_json::Map::new();
                     for (k, (v, o)) in keys {
-                        let val = serde_json::to_value(v)?;
+                        let val = serde_json::to_value(shown_value(section, k, v))?;
                         t.insert(k.clone(), if origin { serde_json::json!({"value": val, "origin": o.to_string()}) } else { val });
                         if section == "recipe" && k == "name" {
                             let shown = serde_json::json!(r.shown);
@@ -470,7 +473,7 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                 for (k, (v, o)) in keys {
                     let v = match v.as_str() {
                         Some(n) if *section == "recipe" && (k == "name" || k == "extends") => &toml::Value::from(st.names.shown(n)),
-                        _ => v,
+                        _ => &shown_value(section, k, v),
                     };
                     let o = match o {
                         Origin::Recipe { name, from } => &Origin::Recipe { name: st.names.shown(name).to_string(), from: from.clone() },
@@ -497,10 +500,14 @@ fn recipe_cmd(cmd: RecipeCmd) -> Result<()> {
                     if *section == "recipe" && (k == "name" || k == "extends" || k == "description") {
                         continue;
                     }
-                    let va = ta.get(k).map(|(v, _)| value_text(v)).unwrap_or_else(|| "(unset)".into());
-                    let vb = tb.get(k).map(|(v, _)| value_text(v)).unwrap_or_else(|| "(unset)".into());
-                    if va != vb {
-                        println!("{:<8} {section}.{k}: {a} {va} | {b} {vb}", stage_of(section));
+                    let (va, vb) = (ta.get(k).map(|(v, _)| v), tb.get(k).map(|(v, _)| v));
+                    if va.map(value_text) != vb.map(value_text) {
+                        let shown = |v: Option<&toml::Value>| match v {
+                            None => "(unset)".to_string(),
+                            Some(_) if is_secret(section, k) => HIDDEN.to_string(),
+                            Some(v) => value_text(v),
+                        };
+                        println!("{:<8} {section}.{k}: {a} {} | {b} {}", stage_of(section), shown(va), shown(vb));
                         n += 1;
                     }
                 }
@@ -604,14 +611,13 @@ fn validate(r: &Resolved, serve_bin: Option<&Path>, image: Option<&str>, no_bina
         pairs.push((k.to_string(), v));
     }
     let text = plan::serve_file(&pairs, &format!("validation of recipe {}", r.name))?;
-    let tmp = std::env::temp_dir().join(format!("dgxer-validate-{}-{}.toml", r.name, std::process::id()));
-    std::fs::write(&tmp, text)?;
-    let res = match image {
+    let dir = private_temp("validate")?;
+    let tmp = dir.0.join("serve.toml");
+    plan::write_settings(&tmp, &text, r.serve().iter().any(|(k, _)| is_secret("serve", k)))?;
+    match image {
         Some(i) => settings::print_config_in_image(i, family, &tmp),
         None => settings::print_config(&bin, &["--config".into(), tmp.display().to_string()], &[]),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    res?;
+    }?;
     Ok(format!(" ({} serve keys checked by {})", pairs.len(), bin.display()))
 }
 
@@ -735,7 +741,7 @@ fn stage_cmd(stage: &str, mut a: StageArgs) -> Result<()> {
             };
             let p = plan::start_plan(&r, &ctx, backend, we.as_ref(), &image)?;
             println!("# {}", p.serve_toml_path.display());
-            print!("{}", p.serve_toml);
+            print!("{}", p.serve_toml_shown);
             if let Some(c) = &p.check {
                 println!("# check (the settings, with the GPU hidden)");
                 println!("{}", c.shell());
@@ -756,8 +762,8 @@ fn weights_folder(o: &plan::OutDir) -> String {
 }
 
 /// Writes one of the files that a start leaves in the weights folder: the serve config file and the lock file.
-fn write_in_weights_folder(path: &Path, text: &str) -> Result<()> {
-    std::fs::write(path, text).map_err(|e| match (e.kind(), path.parent()) {
+fn write_in_weights_folder(path: &Path, text: &str, secret: bool) -> Result<()> {
+    plan::write_settings(path, text, secret).map_err(|e| match (e.kind(), path.parent()) {
         (std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem, Some(dir)) => anyhow!(
             "this user cannot write in the weights folder {}, where a start keeps its settings file: ask for write access, or prepare the weights in a folder of your own (add --set prepare.out=DIR to dgxer prepare and dgxer start)",
             dir.display()
@@ -843,7 +849,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
         }
     }
     let _ = std::fs::remove_file(&rp);
-    write_in_weights_folder(&p.serve_toml_path, &p.serve_toml)?;
+    write_in_weights_folder(&p.serve_toml_path, &p.serve_toml, p.has_secret)?;
     let cfg = p.serve_toml_path.display().to_string();
     // The serve binary checks every setting (its own rules, max_model_len against its MAX_CTX included) and reports
     // the address it will bind, before anything boots.
@@ -856,7 +862,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
     let bytes = std::fs::read(&bin).with_context(|| format!("reading {}", bin.display()))?;
     let inputs = lock::Inputs { serve_bin_sha256: dgx_cli::sha256::sha256_hex(&bytes), ..Default::default() };
     let lock_path = out.join(format!("{}.lock.toml", r.name));
-    write_in_weights_folder(&lock_path, &lock::lock_text(r, &inputs)?)?;
+    write_in_weights_folder(&lock_path, &lock::lock_text(r, &inputs)?, false)?;
     let (args, cwd) = native::start_invocation();
     let mut rec = RunRecord {
         recipe: r.name.clone(),
@@ -871,6 +877,7 @@ fn native_start(r: &Resolved, ctx: &Context, a: &StageArgs, target: Option<&Path
         image_id: None,
         args,
         cwd,
+        key_from: Some(native::key_from(&pc).unwrap_or_default()),
     };
     native::raise_memlock();
     let mut cmd = std::process::Command::new(&bin);
@@ -984,7 +991,7 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
         }
     }
     let _ = std::fs::remove_file(&rp);
-    write_in_weights_folder(&p.serve_toml_path, &p.serve_toml)?;
+    write_in_weights_folder(&p.serve_toml_path, &p.serve_toml, p.has_secret)?;
     let sc = p.seccomp.as_ref().ok_or_else(|| anyhow!("the container plan names no seccomp file"))?;
     std::fs::create_dir_all(sc.parent().unwrap())?;
     std::fs::write(sc, plan::SECCOMP_JSON).with_context(|| format!("writing {}", sc.display()))?;
@@ -1002,7 +1009,7 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
     let bin_label = format!("dgxer.{family}.dgx-serve-cuda.sha256");
     let inputs = lock::Inputs { serve_bin_sha256: labels.get(&bin_label).cloned().unwrap_or_default(), ..Default::default() };
     let lock_path = out.join(format!("{}.lock.toml", r.name));
-    write_in_weights_folder(&lock_path, &lock::lock_text(r, &inputs)?)?;
+    write_in_weights_folder(&lock_path, &lock::lock_text(r, &inputs)?, false)?;
     let o = std::process::Command::new(&p.cmd.argv[0]).args(&p.cmd.argv[1..]).output().context("running docker run")?;
     if !o.status.success() {
         bail!("docker run failed: {}", String::from_utf8_lossy(&o.stderr).trim());
@@ -1022,6 +1029,8 @@ fn container_start(r: &Resolved, ctx: &Context, a: &StageArgs, image: &str) -> R
         image_id: Some(image_id),
         args,
         cwd,
+        // A server in a container reads none of the shell's variables.
+        key_from: None,
     };
     if let Err(e) = rec.write(&dir) {
         // Without a record, dgxer stop cannot find the container: stop it now instead of leaving it running.
@@ -1299,7 +1308,8 @@ fn recipe_stages(name: &str) -> Result<serde_json::Value> {
                 .filter(|s| fp.and_then(|f| f.get(*s)).and_then(|v| v.as_str()) != Some(lock::fingerprint(&r, s, &[]).as_str()))
                 .collect();
             if changed.is_empty() {
-                format!("{} matches the recipe", lock_path.display())
+                let but = if r.serve().iter().any(|(k, _)| is_secret("serve", k)) { " (the API key is not compared)" } else { "" };
+                format!("{} matches the recipe{but}", lock_path.display())
             } else {
                 format!("changed since the last start: {} ({})", changed.join(", "), lock_path.display())
             }
@@ -1356,24 +1366,26 @@ fn server_memory_need(r: &Resolved, image: Option<&str>, src: Option<&Path>, ser
     };
     let ctx = Context { serve_bin, ..ctx };
     let p = plan::start_plan(r, &ctx, backend, Some(&we), image.unwrap_or_default())?;
-    let dir = std::env::temp_dir().join(format!("dgxer-doctor-{}", std::process::id()));
-    std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let (toml, seccomp) = (dir.join("serve.toml"), dir.join("seccomp.json"));
-    let ran = (|| -> Result<std::process::Output> {
-        std::fs::write(&toml, &p.serve_toml)?;
-        std::fs::write(&seccomp, plan::SECCOMP_JSON)?;
-        let c = plan::memory_check_cmd(&p, &toml, &seccomp);
-        let mut command = std::process::Command::new(&c.argv[0]);
-        command.args(&c.argv[1..]).envs(c.env.iter().cloned());
-        command.output().with_context(|| format!("running {}", c.argv[0]))
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    let o = ran?;
+    let dir = private_temp("doctor")?;
+    let (toml, seccomp) = (dir.0.join("serve.toml"), dir.0.join("seccomp.json"));
+    plan::write_settings(&toml, &p.serve_toml, p.has_secret)?;
+    std::fs::write(&seccomp, plan::SECCOMP_JSON)?;
+    let c = plan::memory_check_cmd(&p, &toml, &seccomp);
+    let mut command = std::process::Command::new(&c.argv[0]);
+    command.args(&c.argv[1..]).envs(c.env.iter().cloned());
+    let o = command.output().with_context(|| format!("running {}", c.argv[0]))?;
     if !o.status.success() {
         bail!("{}", plan::memory_check_failure(&String::from_utf8_lossy(&o.stderr)));
     }
     let printed = String::from_utf8_lossy(&o.stdout);
     Ok(plan::memory_needed(&printed).map(|needed| (needed, plan::memory_refusal(&printed))))
+}
+
+/// A new folder for files of this run, for this user alone; it is removed when the value goes.
+fn private_temp(what: &str) -> Result<Scratch> {
+    let dir = std::env::temp_dir().join(format!("dgxer-{what}-{}", std::process::id()));
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(Scratch(dir))
 }
 
 /// The native backend's checks: the serve binary, the packer, the source tree and what `dgxer build` and `dgxer prepare`
@@ -1778,6 +1790,16 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
             bail!("dgxer servers run ({run}): stop them (dgxer stop --all), or pass --restart to stop them and start them again after the update");
         }
     }
+    // Started again without the variable, the server would have another key, or none. Refused before anything stops.
+    if a.restart {
+        for (_, r) in &live {
+            let name = names.shown(&r.recipe);
+            let from = r.key_variable().with_context(|| format!("cannot tell where the {name} server got its API key: stop it first (dgxer stop --recipe {name}), then update"))?;
+            if let Some(v) = from.filter(|v| env(v).is_none_or(|x| x.trim().is_empty())) {
+                bail!("the {name} server got its API key from the environment variable {v}, which this shell does not have: set it and run the update again, or stop the server first (dgxer stop --recipe {name})");
+            }
+        }
+    }
     // --restart on a source install starts native servers again only: the installer builds native binaries, not the
     // release image a container server would need. Refused before anything stops.
     if a.restart && inst.image.is_none() {
@@ -1912,12 +1934,13 @@ fn update_cmd(a: UpdateArgs) -> Result<()> {
     let mut failed = Vec::new();
     for r in &restart {
         let name = names.shown(&r.recipe);
-        let Some(args) = &r.args else {
+        // Checked again: releases up to v1.12.1 also recorded names that are none, and a secret under one of them.
+        let Some(args) = r.args.clone().and_then(native::record_args) else {
             let why = if r.cwd.is_some() { "its start arguments set a secret, so they were not recorded" } else { "started before v1.5, so its arguments were not recorded" };
             println!("{name}: {why}: start it again with dgxer start");
             continue;
         };
-        let args = service::background_args(args);
+        let args = service::background_args(&args);
         if args.iter().any(|x| x == "--image" || x.starts_with("--image=")) {
             println!("{name}: started with --image, so it runs that image again, not the new release's");
         }

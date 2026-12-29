@@ -226,6 +226,7 @@ impl CudaEngine {
     where
         F: FnOnce() -> anyhow::Result<(dgx_engine::Engine, Option<dgx_engine::vision::VisionTower>)> + Send + 'static,
     {
+        anyhow::ensure!(cfg.pass_rows >= dgx_engine::SNAP_EVERY, "pass_rows must be at least {}", dgx_engine::SNAP_EVERY);
         let queue = WaitQueue::new(cfg.queue);
         let (tx, rx) = std_mpsc::channel();
         let (ready_tx, ready_rx) = std_mpsc::channel();
@@ -423,6 +424,21 @@ mod page_reserve_tests {
                 let cap = s.page_rows[a.lane].len() * BLOCK;
                 assert!(cap >= len + 2 * MAX_COPY_SEQ_ROWS, "prompt {l}, max_tokens {m}, len {len}: pages hold {cap} positions, the worst write is {}", len + 2 * MAX_COPY_SEQ_ROWS - 1);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    /// A pass must reach the next snapshot. Refused before anything is loaded.
+    #[test]
+    fn a_pass_below_the_snapshot_spacing_is_refused() {
+        for (rows, wanted) in [(dgx_engine::SNAP_EVERY - 1, "pass_rows must be at least 2048"), (dgx_engine::SNAP_EVERY, "loading")] {
+            let cfg = WorkerConfig { pass_rows: rows, ..WorkerConfig::default() };
+            let e = CudaEngine::start(|| Err(anyhow::anyhow!("loading")), cfg).err().map(|e| e.to_string());
+            assert_eq!(e.as_deref(), Some(wanted), "{rows}");
         }
     }
 }

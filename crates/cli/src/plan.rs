@@ -6,7 +6,7 @@
 //! The container backend mounts what it needs and writes container paths into the serve config file, as
 //! `tools/serve-engine.sh` does with its command-line flags.
 
-use crate::recipe::{Origin, Resolved, revision_group};
+use crate::recipe::{Origin, Resolved, is_secret, revision_group, shown_value};
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -109,6 +109,36 @@ pub fn serve_file(pairs: &[(String, Value)], header: &str) -> Result<String> {
         out.push_str(&format!("{k} = {text}\n"));
     }
     Ok(out)
+}
+
+/// Writes a serve config file. One with a secret is a new file for its owner alone, which then takes the name: a program
+/// that has the file of an earlier start open does not see the secret, and a link in its place is replaced, not followed.
+/// The server runs as the same user, in the container too.
+pub fn write_settings(path: &Path, text: &str, secret: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    if !secret {
+        return std::fs::write(path, text);
+    }
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.uid() != unsafe { libc::geteuid() }) {
+        return Err(std::io::Error::other("the file belongs to another user: use a weights folder of your own (--set prepare.out=DIR), or ask that user to remove it"));
+    }
+    let mut n = 0;
+    let (new, mut f) = loop {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}.{n}.new", std::process::id()));
+        let new = path.with_file_name(name);
+        match std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&new) {
+            Ok(f) => break (new, f),
+            // A name that somebody else's file has, or one that a killed dgxer left, stays as it is.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    f.write_all(text.as_bytes()).and_then(|()| std::fs::rename(&new, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })
 }
 
 /// The backend a start plan is for.
@@ -397,7 +427,12 @@ pub fn prepare_plan(r: &Resolved, ctx: &Context, image: &str, redo: Option<&str>
 #[derive(Debug, Clone)]
 pub struct StartPlan {
     pub serve_toml_path: PathBuf,
+    /// The settings file. It can hold a secret: print [`serve_toml_shown`](Self::serve_toml_shown), write with [`write_settings`].
     pub serve_toml: String,
+    /// The settings file as an output may show it.
+    pub serve_toml_shown: String,
+    /// The settings file holds a secret. Not told from the two texts: a key can be the very words that replace it.
+    pub has_secret: bool,
     pub cmd: Cmd,
     /// `weights.env` was found and read (a dry run without it shows placeholders).
     pub weights_env_read: bool,
@@ -676,7 +711,10 @@ pub fn start_plan(r: &Resolved, ctx: &Context, backend: Backend, weights_env: Op
         }
     };
     let serve_toml = serve_file(&pairs, &header)?;
-    Ok(StartPlan { serve_toml_path, serve_toml, cmd, weights_env_read: weights_env.is_some(), check, seccomp: seccomp_file })
+    let shown: Vec<(String, Value)> = pairs.iter().map(|(k, v)| (k.clone(), shown_value("serve", k, v))).collect();
+    let serve_toml_shown = serve_file(&shown, &header)?;
+    let has_secret = pairs.iter().any(|(k, _)| is_secret("serve", k));
+    Ok(StartPlan { serve_toml_path, serve_toml, serve_toml_shown, has_secret, cmd, weights_env_read: weights_env.is_some(), check, seccomp: seccomp_file })
 }
 
 #[cfg(test)]
@@ -690,6 +728,72 @@ mod tests {
             "XDG_CONFIG_HOME" => Some("/cfg".into()),
             _ => None,
         }
+    }
+
+    /// A settings file with a secret: mode 0600, and one more file never seen.
+    #[test]
+    fn a_file_with_a_secret_is_for_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("dgxer-plan-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for before in [None, Some("lanes = 1\n")] {
+            let p = d.join("a.toml");
+            if let Some(t) = before {
+                std::fs::write(&p, t).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            write_settings(&p, "api_key = \"zebra\"\n", true).unwrap();
+            assert_eq!((mode(&p), std::fs::read_to_string(&p).unwrap().as_str()), (0o600, "api_key = \"zebra\"\n"), "{before:?}");
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no other file is left");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A name for the new file that is taken is left alone, and another user's settings file is not replaced.
+    #[test]
+    fn a_secret_replaces_nobody_elses_file() {
+        let d = std::env::temp_dir().join(format!("dgxer-plan-others-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("a.toml");
+        let taken: Vec<PathBuf> = (0..2).map(|n| d.join(format!("a.toml.{}.{n}.new", std::process::id()))).collect();
+        taken.iter().for_each(|t| std::fs::write(t, "theirs").unwrap());
+        write_settings(&p, "api_key = \"zebra\"\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "api_key = \"zebra\"\n");
+        assert!(taken.iter().all(|t| std::fs::read_to_string(t).is_ok_and(|x| x == "theirs")), "a file that was there is gone or changed");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+        // One user can only name a file of root's; the refusal comes before anything is written beside it.
+        let (theirs, me) = (Path::new("/etc/passwd"), caller_ids().unwrap().0);
+        if me != 0 {
+            let e = write_settings(theirs, "api_key = \"zebra\"\n", true).unwrap_err().to_string();
+            assert!(e.contains("belongs to another user"), "{e}");
+        }
+    }
+
+    /// Whoever has the earlier file open keeps the earlier text, and a link's target is not written.
+    #[test]
+    fn a_secret_goes_into_a_new_file() {
+        use std::io::Read as _;
+        let d = std::env::temp_dir().join(format!("dgxer-plan-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (p, target) = (d.join("a.toml"), d.join("elsewhere"));
+        std::fs::write(&p, "lanes = 1\n").unwrap();
+        let mut open = std::fs::File::open(&p).unwrap();
+        write_settings(&p, "api_key = \"zebra\"\n", true).unwrap();
+        let mut seen = String::new();
+        open.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "lanes = 1\n");
+        std::fs::write(&target, "x").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&target, &p).unwrap();
+        write_settings(&p, "api_key = \"zebra\"\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+        assert!(!std::fs::symlink_metadata(&p).unwrap().is_symlink());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A host on which this user can write every folder and none holds weights.

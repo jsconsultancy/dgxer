@@ -279,7 +279,7 @@ Columns:
 | `lanes` | `--lanes` | `8` | binary | new | Concurrent sequences, 1 to 64 (MAX_LANES). | dgx-serve-cuda.rs |
 | `snapshots` | `--snapshots` | `16` | binary | new | Prefix-cache snapshot slots, about 59 MB each. | dgx-serve-cuda.rs |
 | `kv_tokens` | `--kv-tokens` | `600000` | binary | new | KV page pool shared by the lanes, in tokens. The pool always holds at least one lane's context. | dgx-serve-cuda.rs |
-| `pass_rows` | `--pass-rows` | `16384` | binary | new | Most prompt rows in one layer-major prefill pass. | dgx-serve-cuda.rs |
+| `pass_rows` | `--pass-rows` | `16384` | binary | new | Most prompt rows in one layer-major prefill pass, at least 2048. | dgx-serve-cuda.rs |
 | `prefill_rows_per_round` | `--prefill-rows-per-round` | `65536` (Qwen4), `8192` (Qwen3.8) | binary | new | With `prefill_first` off: prefill row-layers per decode round. | dgx-serve-cuda.rs |
 | `prefill_first` | `--prefill-first`, `--no-prefill-first`, `--prefill-interleave` | `false` (Qwen4), `true` (Qwen3.8) | binary | new | A prompt's passes run to their end while lanes decode. False interleaves them with the rounds. Since v1.1 a Qwen4 server interleaves by default at 65536 row-layers per round, which shortens the decode stall while a long prompt prefills. Qwen3.8 keeps prefill first. Logged at boot as `prefill first (...)` or `prefill interleaved, N row-layers per round`. | dgx-serve-cuda.rs |
 | `pack_admission` | `--pack-admission`, `--no-pack-admission` | `true` | binary | new | Prefill prompts that arrive together in one packed pass (speculative rounds only). | dgx-serve-cuda.rs |

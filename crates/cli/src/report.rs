@@ -437,7 +437,7 @@ mod tests {
         let serve: String = table()
             .iter()
             .map(|(n, _)| format!("{n} = \"{SECRET}\"\n"))
-            .chain([format!("{SECRET} = \"{SECRET}\"\n")])
+            .chain([format!("zq7_private = \"{SECRET}\"\n")])
             .collect();
         let base = RecipeFile::parse("[recipe]\nname = \"qwen4\"\n[model]\nfamily = \"qwen4\"\nrevision = \"00b1f612ea8c24739c2fc38d010d92ce54349e22\"\n[serve]\nlanes = 8\n", "built-in", None).unwrap();
         let own = format!(
@@ -458,6 +458,7 @@ mod tests {
             image_id: Some(SECRET.into()),
             args: Some(vec![SECRET.into()]),
             cwd: Some(SECRET.into()),
+            key_from: Some(SECRET.into()),
         };
         let health = Health { code: 200, text: format!("degraded: {SECRET}\n{SECRET}"), kernels: Some(format!("qwen4 {SECRET}")) };
         let log = format!("prompt {SECRET}\nthread '{SECRET}' panicked at {SECRET}\nreply {SECRET}\nwarning: left out of the prompt: {SECRET}\n");
@@ -486,7 +487,7 @@ mod tests {
             servers: &servers,
             ended: &[("qwen4", Ended { state: "exited", code: 70, out_of_memory: false })],
         });
-        assert!(!t.to_lowercase().contains(SECRET), "{t}");
+        assert!(!t.to_lowercase().contains(SECRET) && !t.contains("zq7_private"), "{t}");
         // What the reader of a problem report needs is there.
         for want in [
             "version: 1.10-3",

@@ -135,6 +135,17 @@ pub fn valid_name(n: &str) -> bool {
         && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
 }
 
+/// The name of a server setting, as the server's config file takes it: lowercase letters, digits and `_`.
+pub fn valid_setting(n: &str) -> bool {
+    !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The table and the key that the left side of a `--set` assignment names; a key alone is one of `[serve]`.
+pub fn setting_of(lhs: &str) -> (&str, &str) {
+    let lhs = lhs.trim();
+    lhs.split_once('.').unwrap_or(("serve", lhs))
+}
+
 fn check_layout(t: &Table) -> Result<()> {
     for (section, v) in t {
         if !SECTIONS.contains(&section.as_str()) {
@@ -146,6 +157,10 @@ fn check_layout(t: &Table) -> Result<()> {
                 bail!("{section}.{key}: nested tables and arrays are not allowed");
             }
             if section == "serve" {
+                // The server drops spaces around a name. With them the name would pass every rule here as another setting.
+                if !valid_setting(key) {
+                    bail!("serve.{key:?} is not a setting name (lowercase letters, digits and _)");
+                }
                 continue;
             }
             let Some((_, _, allowed)) = KEYS.iter().find(|(s, k, _)| s == section && k == key) else {
@@ -249,13 +264,11 @@ impl Resolved {
     /// as a TOML value when it parses as one (`8`, `true`, `"text"`), else as a string; `unset` removes the key.
     pub fn set(&mut self, assignment: &str) -> Result<()> {
         let (lhs, rhs) = assignment.split_once('=').ok_or_else(|| anyhow!("--set {assignment}: expected key=value"))?;
-        let lhs = lhs.trim();
-        let (section, key) = match lhs.split_once('.') {
-            Some((s, k)) => (s, k),
-            None => ("serve", lhs),
-        };
+        let (section, key) = setting_of(lhs);
+        // A name that is none can be a secret's with a slip in it, so its value is not shown either.
+        let shown = if is_secret("serve", key) || !valid_setting(key) { format!("{}=...", lhs.trim()) } else { assignment.to_string() };
         if !SECTIONS.contains(&section) || section == "recipe" {
-            bail!("--set {assignment}: {section} is not a table --set can change");
+            bail!("--set {shown}: {section} is not a table --set can change");
         }
         let rhs = rhs.trim();
         let value: Value = format!("v = {rhs}")
@@ -267,7 +280,7 @@ impl Resolved {
         let mut inner = Table::new();
         inner.insert(key.to_string(), value.clone());
         probe.insert(section.to_string(), Value::Table(inner));
-        check_layout(&probe).map_err(|e| anyhow!("--set {assignment}: {e}"))?;
+        check_layout(&probe).map_err(|e| anyhow!("--set {shown}: {e}"))?;
         let t = self.tables.entry(section.to_string()).or_default();
         if value.as_str() == Some(UNSET) {
             t.remove(key);
@@ -365,6 +378,29 @@ pub fn stage_of(section: &str) -> &'static str {
         "requires" => "host",
         _ => "recipe",
     }
+}
+
+/// Whether the value of this setting is a secret, which no output shows.
+pub fn is_secret(section: &str, key: &str) -> bool {
+    section == "serve" && crate::native::SECRET_SETTINGS.contains(&key)
+}
+
+/// The value as an output may show it.
+pub fn shown_value(section: &str, key: &str, v: &Value) -> Value {
+    if is_secret(section, key) { crate::report::HIDDEN.into() } else { v.clone() }
+}
+
+/// A recipe file's table as an output may show it. None: it holds no secret, so the file's own text can be shown.
+pub fn shown_table(table: &Table) -> Option<Table> {
+    let mut t = table.clone();
+    let mut any = false;
+    for (section, keys) in t.iter_mut() {
+        for (k, v) in keys.as_table_mut().into_iter().flatten().filter(|(k, _)| is_secret(section, k)) {
+            *v = shown_value(section, k, v);
+            any = true;
+        }
+    }
+    any.then_some(t)
 }
 
 /// Renders a value as TOML text (`8`, `true`, `"text"`).

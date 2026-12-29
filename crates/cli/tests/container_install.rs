@@ -3,7 +3,6 @@
 //! and `curl` are fakes on PATH that log their arguments, and the prefix is a scratch directory that holds a copy of the
 //! dgxer binary.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -27,8 +26,15 @@ fn repo() -> PathBuf {
 
 fn sh(p: &Path, body: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, format!("#!/bin/bash\n{body}\n")).unwrap();
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(p, &format!("#!/bin/bash\n{body}\n"));
+}
+
+/// Writes an executable file. Another process makes it: a write handle that a parallel test's child inherits would make the file busy.
+fn program(p: &Path, text: &str) {
+    let t = p.with_extension("text");
+    std::fs::write(&t, text).unwrap();
+    let o = Command::new("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
+    assert!(o.success(), "{}", p.display());
 }
 
 struct Fake {

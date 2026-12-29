@@ -4,6 +4,22 @@ What changed for the people who run dgxer, newest first. The full notes of a rel
 [release page](https://github.com/salient-data/dgxer/releases). Prepared weights stay valid across releases unless an entry
 says otherwise.
 
+## v1.12.2
+
+A release with fixes. Please update if you use image input or have an API key in a recipe, and restart running servers:
+`dgxer update --restart`. If your server gets its API key from an environment variable, set it in the shell before you run this.
+
+- **Fixed, with image input on: in rare cases the server used a small part of one picture, in its top left corner, for another
+  picture,** also between users of one server. In our test, this led to some wrong answers about that part.
+- **Fixed: an API key written directly in a recipe or given with `--set api_key=...` could be read by other users of the machine,** in
+  the server's settings file or its lock file. If others can log in there, change such a key, and start the recipe once: that
+  replaces both files. A key in an `api_key_file` was not affected.
+- `dgxer start --dry-run`, `dgxer recipe show` and `dgxer recipe diff` no longer print such a key.
+- **Changed: the name of a server setting in a recipe or in `--set` has only lowercase letters, digits and `_`.** Others are refused.
+- `dgxer update --restart` stops nothing if a server got its API key from an environment variable that the shell does not have.
+- Fixed: a follow-up that comes in the moment its last answer ends no longer reads the whole conversation again.
+- **Changed: `pass_rows` must be at least 2048.** A smaller value stopped the server at the first longer prompt.
+
 ## v1.12.1
 
 This release has security fixes, so please update. Restart running servers after the update: `dgxer update --restart`.

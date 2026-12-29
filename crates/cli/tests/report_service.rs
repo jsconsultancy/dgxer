@@ -9,6 +9,14 @@ use std::process::{Command, Output};
 /// The planted word. It is part of every path of these tests, too.
 const PRIVATE: &str = "zq7canary";
 
+/// Writes an executable file. Another process makes it: a write handle that a parallel test's child inherits would make the file busy.
+fn program(p: &Path, text: &str) {
+    let t = p.with_extension("text");
+    std::fs::write(&t, text).unwrap();
+    let o = Command::new("sh").args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\" && rm \"$1\"", "sh"]).arg(&t).arg(p).status().unwrap();
+    assert!(o.success(), "{}", p.display());
+}
+
 struct Host {
     d: PathBuf,
 }
@@ -38,8 +46,7 @@ esac"#
 
     fn tool(&self, name: &str, body: &str) {
         let p = self.d.join("bin").join(name);
-        std::fs::write(&p, format!("#!/bin/bash\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program(&p, &format!("#!/bin/bash\n{body}\n"));
     }
 
     fn run(&self, args: &[&str]) -> Output {

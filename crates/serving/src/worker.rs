@@ -789,14 +789,35 @@ fn insert_check_from_env() -> anyhow::Result<bool> {
 
 /// Whether a waiting prompt continues a conversation whose last turn's insert is pending: it shares with the pending
 /// tokens at least the finished prompt's whole blocks (and at least one block). It then waits for the check rather than
-/// admit as a cache miss (a recompute costs far more than the scan). A prompt that shares only a
-/// common system prompt with it does not wait.
+/// admit as a cache miss (a recompute costs far more than the scan). A prompt that shares only a common system prompt with
+/// it does not wait, unless the finished prompt has no whole block beyond that: then it waits for nothing it can use.
 fn waits_for_pending(prompt: &[u32], pending: &[Option<Pending>]) -> bool {
     let block = dgx_sched::prefix::BLOCK;
     pending.iter().flatten().any(|p| {
         let need = (p.prompt_len / block * block).max(block);
         p.tokens.len() >= need && prompt.len() >= need && prompt[..need] == p.tokens[..need]
     })
+}
+
+/// Whether a waiting prompt continues a conversation whose last turn is not in the cache yet but soon will be: its insert
+/// is pending ([`waits_for_pending`]), or its lane has yet to apply its STOP. The client gets the turn's last event before
+/// that, so its next request can come first. A lane that caches nothing (cancelled, failed) is not waited for. Another
+/// user's prompt with the same whole blocks waits as well, at most until the lane has stopped and its check has answered.
+/// The wait ends: a posted STOP keeps rounds running until it is applied, and a worker reset frees the lane.
+fn waits_for_turn(prompt: &[u32], pending: &[Option<Pending>], lanes: &[Option<Running>]) -> bool {
+    let block = dgx_sched::prefix::BLOCK;
+    waits_for_pending(prompt, pending)
+        || ending(lanes).any(|r| {
+            // The tokens that the turn will have in the cache: its prompt and all it generated but the last.
+            let (key, out) = (r.req.key(), &r.req.generated);
+            let need = (key.len() / block * block).max(block);
+            prompt.len() >= need && key.len() + out.len() > need && prompt.iter().zip(key.iter().chain(out)).take(need).all(|(a, b)| a == b)
+        })
+}
+
+/// The lanes whose turn finished normally and whose STOP is not applied yet.
+fn ending(lanes: &[Option<Running>]) -> impl Iterator<Item = &Running> {
+    lanes.iter().flatten().filter(|r| matches!(r.kind, Kind::Round { stopping: Some((_, true)) }))
 }
 
 /// DGX_PROMPT_SNAP: unset or "0" off, "1" on; anything else is an error, so a typo cannot pass silently.
@@ -1470,7 +1491,7 @@ impl Worker {
         }
         (1..self.waiting.len()).find(|&j| {
             let r = &self.waiting[j];
-            !r.prompt.is_empty() && r.prompt.len() < usable && !waits_for_pending(r.key(), &self.pending) && self.sched.fits_now(r.prompt.len(), r.params.max_tokens as usize)
+            !r.prompt.is_empty() && r.prompt.len() < usable && !waits_for_turn(r.key(), &self.pending, &self.lanes) && self.sched.fits_now(r.prompt.len(), r.params.max_tokens as usize)
         })
     }
 
@@ -1509,6 +1530,7 @@ impl Worker {
             len: self.waiting.len(),
             busy: self.pages_in_use(),
             checks: self.pending.iter().flatten().count(),
+            ending: ending(&self.lanes).count(),
         }
     }
 
@@ -1578,9 +1600,11 @@ impl Worker {
             // Worst-case pages (prompt + max_tokens): an admitted request never runs the
             // pool dry mid-decode (lanes would end short with finish_reason length);
             // one that does not fit waits (NoPages) below.
-            // A follow-up of a turn whose insert check is still running waits for it (poll_inserts, next loop).
-            if waits_for_pending(req.key(), &self.pending) {
-                dbg_line!("admit req {}: waits for a pending insert check", req.id);
+            // A follow-up of a turn that is still on its way to the cache waits for it: for its lane's STOP (deliver), then
+            // for its insert check (poll_inserts), both in the next loops.
+            if waits_for_turn(req.key(), &self.pending, &self.lanes) {
+                let what = if waits_for_pending(req.key(), &self.pending) { "a pending insert check" } else { "its last turn's lane to stop" };
+                dbg_line!("admit req {}: waits for {what}", req.id);
                 self.note_skip("pending insert", rows);
                 // The answer changes the mark, and so opens the gate.
                 let mark = self.admit_mark();
@@ -3163,6 +3187,104 @@ mod lane_error_tests {
         assert!(rig.stops.is_empty(), "no round mailbox for the host decoder");
     }
 
+    /// The next request of a conversation, as `admit` treats it: None while it waits, else the rows it restores.
+    fn follow_up(rig: &mut Rig, pending: &[Option<Pending>], prompt: &[u32]) -> Option<usize> {
+        if waits_for_turn(prompt, pending, &rig.lanes) {
+            return None;
+        }
+        let a = rig.sched.admit_reserving(900, prompt, 64).expect("admitted");
+        Some(a.restored)
+    }
+
+    /// A lane decodes a turn of a conversation and ends it. Gives the lane, and the conversation's next prompt.
+    fn end_turn(rig: &mut Rig, finished: bool) -> (usize, Vec<u32>) {
+        let l = rig.start(true);
+        let r = rig.lanes[l].as_mut().unwrap();
+        r.req.generated = (0..100).map(|i| 60_000 + i).collect();
+        let next: Vec<u32> = r.req.prompt.iter().chain(&r.req.generated).copied().chain(70_000..70_050).collect();
+        let reason = if finished { FinishReason::Stop } else { FinishReason::Cancelled };
+        assert!(!stop_running(&mut rig.lanes, &mut rig.sched, &mut rig.mb, &mut |_| 7, l, finished, reason));
+        assert!(matches!(rig.events(l).last(), Some(EngineEvent::Finished(_))), "the client has the turn's end before the STOP is applied");
+        (l, next)
+    }
+
+    fn mark(rig: &Rig, pending: &[Option<Pending>]) -> Mark {
+        let (checks, ending) = (pending.iter().flatten().count(), ending(&rig.lanes).count());
+        Mark { sched: rig.sched.state_mark(), front: 900, back: 900, len: 1, busy: true, checks, ending }
+    }
+
+    /// The device holds the STOP back and the follow-up is there already: it waits for the STOP, then for the insert check,
+    /// and restores the turn. Each step opens the admission gate again.
+    #[test]
+    fn a_follow_up_that_comes_before_the_stop_is_applied_restores_the_turn() {
+        let mut rig = Rig::new();
+        let (l, next) = end_turn(&mut rig, true);
+        let mut pending: Vec<Option<Pending>> = (0..4).map(|_| None).collect();
+        assert_eq!(follow_up(&mut rig, &pending, &next), None, "waits for the lane to stop");
+        let mut gate = AdmitGate::default();
+        let now = std::time::Instant::now();
+        gate.refused(mark(&rig, &pending), now, None);
+        assert!(gate.wake(mark(&rig, &pending), now).is_none(), "nothing has changed");
+        // A stranger, and the same conversation from another point on, do not wait.
+        let mut other = next.clone();
+        other[100] = 1;
+        assert!(!waits_for_turn(&other, &pending, &rig.lanes));
+        assert!(!waits_for_turn(&next[..63], &pending, &rig.lanes));
+        // The STOP is applied: the lane's turn goes to the insert check.
+        let r = rig.lanes[l].take().unwrap();
+        let snap = rig.sched.alloc_turn_snapshot(l).unwrap();
+        let tokens: Vec<u32> = r.req.prompt.iter().chain(&r.req.generated[..99]).copied().collect();
+        pending[l] = Some(Pending { id: r.req.id, tokens: tokens.clone(), prompt_len: 300, snap: Some(snap), replay: 0, started: now });
+        assert!(gate.wake(mark(&rig, &pending), now).is_some(), "the applied STOP opens the gate");
+        assert_eq!(follow_up(&mut rig, &pending, &next), None, "waits for the check");
+        gate.refused(mark(&rig, &pending), now, None);
+        // The check answers: cached.
+        pending[l] = None;
+        rig.sched.finish_completion(&mut rig.mb, l, &tokens, snap);
+        rig.sched.on_applied(rig.mb.posted);
+        assert!(gate.wake(mark(&rig, &pending), now).is_some(), "the answer opens the gate");
+        assert_eq!(follow_up(&mut rig, &pending, &next), Some(399), "the whole turn is restored");
+    }
+
+    /// Whatever becomes of the lane, the follow-up is admitted.
+    #[test]
+    fn a_follow_up_never_waits_for_a_turn_that_does_not_come() {
+        let none = [None, None, None, None];
+        // Cancelled: nothing will be cached, so it does not wait at all.
+        let mut rig = Rig::new();
+        let (_, next) = end_turn(&mut rig, false);
+        assert_eq!(follow_up(&mut rig, &none, &next), Some(0), "cancelled");
+        // The device fails the lane while it decodes.
+        let mut rig = Rig::new();
+        let l = rig.start(true);
+        let next: Vec<u32> = rig.lanes[l].as_ref().unwrap().req.prompt.iter().copied().chain(0..100).collect();
+        rig.fail(&Robust::default(), &[(l, LERR_NONFINITE)]);
+        assert_eq!(follow_up(&mut rig, &none, &next), Some(0), "failed");
+        // The STOP is applied and the turn is not cached (no snapshot, or the check turned it away).
+        let mut rig = Rig::new();
+        let (l, next) = end_turn(&mut rig, true);
+        assert_eq!(follow_up(&mut rig, &none, &next), None);
+        rig.lanes[l] = None;
+        release_in(&mut rig.sched, &mut rig.mb, l, false);
+        assert_eq!(follow_up(&mut rig, &none, &next), Some(0), "released with nothing cached");
+        // The worker is reset before the STOP is applied.
+        let mut rig = Rig::new();
+        let (_, next) = end_turn(&mut rig, true);
+        assert_eq!(follow_up(&mut rig, &none, &next), None);
+        release_everything(&mut rig.lanes, &mut rig.sched, &mut rig.mb, &mut |_| ());
+        assert_eq!(follow_up(&mut rig, &none, &next), Some(0), "reset");
+    }
+
+    /// The parts of the worker's loop that need a GPU: admission and backfill both ask [`waits_for_turn`].
+    #[test]
+    fn admission_and_backfill_ask_for_the_turn() {
+        let src = include_str!("worker.rs");
+        for (f, end) in [("    fn admit(&mut self)", "admit_reserving("), ("    fn backfill_candidate(&mut self", "    fn note_admitted")] {
+            let body = src[src.find(f).unwrap()..].split(end).next().unwrap();
+            assert!(body.contains("waits_for_turn("), "{f}");
+        }
+    }
+
     #[test]
     fn an_empty_or_already_stopping_lane_is_skipped_and_counted_once() {
         let mut rig = Rig::new();
@@ -3364,7 +3486,7 @@ mod release_guard_tests {
     /// pass (admit_gate.rs has the gate's side of it).
     #[test]
     fn a_wait_for_an_insert_check_closes_the_admission_gate() {
-        let from = SRC.find("            if waits_for_pending(req.key(), &self.pending) {").expect("admit's branch");
+        let from = SRC.find("            if waits_for_turn(req.key(), &self.pending, &self.lanes) {").expect("admit's branch");
         let branch = SRC[from..].split("break;").next().unwrap();
         assert!(branch.contains("self.gate.refused(mark, now, None);"), "{branch}");
     }

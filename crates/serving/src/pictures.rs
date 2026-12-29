@@ -23,7 +23,7 @@ use std::sync::{Arc, mpsc};
 use tokio::sync::oneshot;
 
 use dgx_engine::media::{LaneMedia, MediaRows, Picture, RopePlan};
-use dgx_sched::media_key::{PictureKey, cache_ids};
+use dgx_sched::media_key::{PictureKey, PictureNumbers};
 use dgx_server::engine::EngineEvent;
 use dgx_server::pictures::{Hold, HostBytes, PictureId, PictureIndex, PictureInput, Pixels};
 
@@ -95,6 +95,8 @@ pub(crate) struct Store {
     leaving: Vec<(Vec<Part>, Hold)>,
     index: Arc<PictureIndex>,
     clock: u64,
+    /// The pictures' numbers in the prefix cache's keys. They outlive the rows.
+    numbers: PictureNumbers,
 }
 
 fn rows_in(at: &[Part]) -> usize {
@@ -103,7 +105,7 @@ fn rows_in(at: &[Part]) -> usize {
 
 impl Store {
     pub fn new(rows: usize, index: Arc<PictureIndex>) -> Self {
-        Self { rows, free: Free(BTreeMap::from([(0, rows)])), kept: HashMap::new(), leaving: Vec::new(), index, clock: 0 }
+        Self { rows, free: Free(BTreeMap::from([(0, rows)])), kept: HashMap::new(), leaving: Vec::new(), index, clock: 0, numbers: PictureNumbers::default() }
     }
 
     /// The rows of `id`, if the store has them, now used.
@@ -160,6 +162,7 @@ impl Store {
     }
 
     /// The store's contents cannot be trusted any more, and no request that goes on has rows in it.
+    /// The numbers stay: a key made before a reset must never fit another picture after it.
     fn clear(&mut self) {
         for id in self.kept.keys() {
             self.index.forget(id);
@@ -224,15 +227,17 @@ impl ReqMedia {
                     }
                     Have::Pixels(rgb, bytes, None)
                 }
-                Pixels::Held(hold) => {
+                Pixels::Held(_) => {
                     let gone = || EngineEvent::Unavailable("a picture of this request is no longer in the server's memory; retry".into());
-                    let (at, _) = store.get(&p.id).ok_or_else(gone)?;
+                    // The hold of these rows. The route's own can be of older ones: a picture that was read again has new rows.
+                    let (at, hold) = store.get(&p.id).ok_or_else(gone)?;
                     Have::Rows(at, Some(hold))
                 }
             };
             pics.push(Pic { start: p.start, id: p.id, have });
         }
-        Ok(Some(Box::new(Self { key: cache_ids(prompt, &keys), plan, pics, large: false })))
+        let key = store.numbers.cache_ids(prompt, &keys).ok_or_else(|| fault("the numbers for new pictures are used up; restart the server".into()))?;
+        Ok(Some(Box::new(Self { key, plan, pics, large: false })))
     }
 
     /// The end of the last picture.
@@ -1326,6 +1331,52 @@ mod tests {
         s.store.forget(&x);
         assert_eq!(run(&mut s, &mut t, &mut [(3, &mut twice)], false), Seen::Going);
         whole(&s.store, 128, &[]);
+    }
+
+    /// A route has looked a picture up. Before its request arrives, the picture is forgotten (or the store reset) and read
+    /// again for another request. The late request gets the new rows, and they stay its own while it waits.
+    #[test]
+    fn a_late_request_keeps_the_rows_it_was_given() {
+        for reset in [false, true] {
+            let (mut s, b) = (sight(128), bytes());
+            let mut t = Fake { len: 5, ..Fake::default() };
+            let (x, y, z) = (id(1, 8, 8), id(2, 8, 8), id(3, 8, 8));
+            let mut m = request(&mut s, &b, &[x]).unwrap();
+            run(&mut s, &mut t, &mut [(1, &mut m)], false);
+            let hold = s.store.index.hold(&x).unwrap();
+            drop(m);
+            if reset {
+                s.reset(&mut t);
+            } else {
+                s.store.forget(&x);
+            }
+            let mut m = request(&mut s, &b, &[x]).unwrap();
+            run(&mut s, &mut t, &mut [(2, &mut m)], false);
+            drop(m);
+            let list = vec![PictureInput { start: 1, id: x, pixels: Pixels::Held(hold) }];
+            let late = ReqMedia::new(&[5; 66], list, Some(&mut s.store)).unwrap().unwrap();
+            let mine = late.lane().rows[0].row0;
+            // Two more pictures want room: together with the late request's they do not fit.
+            for (req, other) in [(3, y), (4, z)] {
+                let mut m = request(&mut s, &b, &[other]).unwrap();
+                run(&mut s, &mut t, &mut [(req, &mut m)], false);
+                assert!(m.ready() && m.lane().rows[0].row0 != mine, "reset {reset}: another picture has the late request's rows");
+            }
+            whole(&s.store, 128, &[]);
+        }
+    }
+
+    /// The same picture keeps its key, also while a request holds it, and no other picture gets that key after a reset.
+    #[test]
+    fn a_pictures_key_outlives_a_reset() {
+        let (mut s, mut t, b) = (sight(300), Fake::default(), bytes());
+        let [x, y] = [id(1, 8, 8), id(2, 8, 8)];
+        let running = request(&mut s, &b, &[x]).unwrap();
+        assert_eq!(request(&mut s, &b, &[x]).unwrap().key, running.key);
+        s.reset(&mut t);
+        let other = request(&mut s, &b, &[y]).unwrap();
+        assert!((1..65).all(|i| other.key[i] != running.key[i]), "every token of the picture differs");
+        assert_eq!(request(&mut s, &b, &[x]).unwrap().key, running.key);
     }
 
     #[test]

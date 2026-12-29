@@ -33,6 +33,8 @@ pub(crate) struct Mark {
     pub busy: bool,
     /// Finished lanes whose insert check has not answered: a follow-up of such a turn waits for it.
     pub checks: usize,
+    /// Lanes whose turn finished and whose STOP is not applied yet: a follow-up of such a turn waits for that too.
+    pub ending: usize,
 }
 
 /// Why admission is tried.
@@ -128,7 +130,7 @@ mod tests {
 
         fn mark(&self) -> Mark {
             let id = |r: Option<&(u64, Vec<u32>)>| r.map_or(0, |r| r.0);
-            Mark { sched: self.s.state_mark(), front: id(self.queue.first()), back: id(self.queue.last()), len: self.queue.len(), busy: true, checks: 0 }
+            Mark { sched: self.s.state_mark(), front: id(self.queue.first()), back: id(self.queue.last()), len: self.queue.len(), busy: true, checks: 0, ending: 0 }
         }
 
         /// One pass of the loop at `now`: true if the front request was admitted.

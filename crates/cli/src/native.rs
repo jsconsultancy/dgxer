@@ -212,6 +212,11 @@ pub struct RunRecord {
     /// The directory `dgxer start` ran in, so relative paths in `args` resolve the same way on a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Native backend: the environment variable that gave the server its API key or its key file, never the value; empty
+    /// when none did. The server started again without it would have another key, or none. None in a container's record
+    /// and in records written before v1.12.2 ([`key_variable`](Self::key_variable)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_from: Option<String>,
 }
 
 impl RunRecord {
@@ -223,6 +228,28 @@ impl RunRecord {
             None => format!("pid {}", self.pid),
         }
     }
+    /// The environment variable that gave this running server its key. A native record from before v1.12.2 does not say it,
+    /// so the server's own environment does: only whether it has one of the two names with a value.
+    pub fn key_variable(&self) -> Result<Option<String>> {
+        match (&self.key_from, &self.container) {
+            (Some(v), _) => Ok(Some(v.clone()).filter(|v| !v.is_empty())),
+            (None, Some(_)) => Ok(None),
+            (None, None) => {
+                let p = format!("/proc/{}/environ", self.pid);
+                Ok(key_name_in(&std::fs::read(&p).with_context(|| format!("reading {p}"))?))
+            }
+        }
+    }
+}
+
+/// The variable of a process's environment that gives a server its key. A key file counts before a key, and an empty
+/// variable counts as absent, both as in the server.
+fn key_name_in(environ: &[u8]) -> Option<String> {
+    let set = |n: &str| {
+        let value = |x: &[u8]| x.strip_prefix(n.as_bytes())?.strip_prefix(b"=".as_slice()).map(|v| !v.trim_ascii().is_empty());
+        environ.split(|b| *b == 0).any(|x| value(x) == Some(true))
+    };
+    ["DGX_API_KEY_FILE", "DGX_API_KEY"].into_iter().find(|n| set(n)).map(String::from)
 }
 
 /// The first 12 characters of a container id, as `docker ps` shows it.
@@ -254,13 +281,24 @@ pub fn with_recipe_key(mut args: Vec<String>, names: &store::Names) -> Vec<Strin
 }
 
 /// `args` for a run record, or None when one of them sets a secret setting (`--set api_key=...`, `--set=serve.api_key=...`):
-/// a record holds no secret value, so such a server is not restarted by `dgxer update --restart`.
+/// a record holds no secret value, so such a server is not restarted by `dgxer update --restart`. Nor is one with a `--set`
+/// of something that is no setting's name: an older release took it, and it can hide a secret.
 pub fn record_args(args: Vec<String>) -> Option<Vec<String>> {
-    let secret = args.iter().any(|a| {
-        let a = a.strip_prefix("--set=").unwrap_or(a);
-        a.split_once('=').is_some_and(|(k, _)| SECRET_SETTINGS.contains(&k.strip_prefix("serve.").unwrap_or(k).trim()))
+    let bad = args.iter().enumerate().any(|(i, a)| {
+        let set = a.strip_prefix("--set=").or((i > 0 && args[i - 1] == "--set").then_some(a));
+        set.unwrap_or(a).split_once('=').is_some_and(|(k, _)| {
+            let name = crate::recipe::setting_of(k).1;
+            SECRET_SETTINGS.contains(&name.trim()) || set.is_some() && !crate::recipe::valid_setting(name)
+        })
     });
-    (!secret).then_some(args)
+    (!bad).then_some(args)
+}
+
+/// The environment variable that gives a server with these settings its API key, as `--print-config` names the origins.
+/// A key file counts before a key, as in the server.
+pub fn key_from(printed: &[crate::settings::Printed]) -> Option<String> {
+    let of = |name: &str| printed.iter().find(|x| x.name == name && x.source != "default");
+    of("api_key_file").or_else(|| of("api_key"))?.source.strip_prefix("env ").map(String::from)
 }
 
 impl RunRecord {
@@ -1240,7 +1278,51 @@ mod tests {
     }
 
     fn record_for(pid: u32, exe: &str) -> RunRecord {
-        RunRecord { recipe: "r".into(), pid, exe: exe.into(), host: "127.0.0.1".into(), port: 1, log: None, config: "/c".into(), started: 0, container: None, image_id: None, args: None, cwd: None }
+        RunRecord { recipe: "r".into(), pid, exe: exe.into(), host: "127.0.0.1".into(), port: 1, log: None, config: "/c".into(), started: 0, container: None, image_id: None, args: None, cwd: None, key_from: None }
+    }
+
+    #[test]
+    fn a_key_from_the_environment_is_known_by_its_variable() {
+        let from = |lines: &str| key_from(&crate::settings::parse_print_config(lines));
+        let (file, none, env) = ("api_key_file = \"/k\" # file /s.toml:3\n", "# api_key_file = (unset) # default\n", "# api_key = <set> # env DGX_API_KEY\n");
+        assert_eq!(from(&format!("{none}{env}")).as_deref(), Some("DGX_API_KEY"));
+        assert_eq!(from(&format!("{file}{env}")), None, "the recipe's key file counts");
+        assert_eq!(from(&format!("api_key_file = \"/k\" # env DGX_API_KEY_FILE\n{env}")).as_deref(), Some("DGX_API_KEY_FILE"));
+        assert_eq!(from(&format!("{none}# api_key = <set> # file /s.toml:4\n")), None);
+        assert_eq!(from(&format!("{none}# api_key = (unset) # default\n")), None);
+    }
+
+    /// Every spelling that a release up to v1.12.1 took as a secret setting.
+    #[test]
+    fn a_record_keeps_no_arguments_with_a_secret_in_any_spelling() {
+        for lhs in ["api_key", "serve.api_key", " serve.api_key", "serve. api_key", "serve.api_key ", " api_key "] {
+            for args in [vec!["start".to_string(), "--set".into(), format!("{lhs}=zebra")], vec![format!("--set={lhs}=zebra")]] {
+                assert_eq!(record_args(args), None, "{lhs:?}");
+            }
+        }
+        let plain = vec!["--set".to_string(), "api_key_file=/k".into(), "--set".into(), "serve.lanes=4".into()];
+        assert_eq!(record_args(plain.clone()), Some(plain));
+    }
+
+    /// A comment line, then the key's name: no setting's name, and a server read the key from its second line.
+    #[test]
+    fn arguments_with_a_name_that_is_none_are_not_used_again() {
+        for lhs in ["# x\napi_key", "serve.# x\napi_key", "lanes\napi_key", "API_KEY", ""] {
+            for args in [vec!["start".to_string(), "--set".into(), format!("{lhs}=zebra")], vec![format!("--set={lhs}=zebra")]] {
+                assert_eq!(record_args(args), None, "{lhs:?}");
+            }
+        }
+        let plain: Vec<String> = ["start", "--recipe=my recipe", "--set", "prepare.out=/w=1", "--set=lanes=4", "--image=a:b"].map(String::from).into();
+        assert_eq!(record_args(plain.clone()), Some(plain));
+    }
+
+    #[test]
+    fn an_environment_names_the_keys_variable() {
+        let of = |e: &str| key_name_in(e.as_bytes());
+        assert_eq!(of("A=1\0DGX_API_KEY=zebra\0B=2\0").as_deref(), Some("DGX_API_KEY"));
+        assert_eq!(of("DGX_API_KEY=zebra\0DGX_API_KEY_FILE=/k\0").as_deref(), Some("DGX_API_KEY_FILE"));
+        assert_eq!(of("DGX_API_KEY=zebra\0DGX_API_KEY_FILE= \0").as_deref(), Some("DGX_API_KEY"), "an empty one is absent");
+        assert_eq!(of("DGX_API_KEY=\0XDGX_API_KEY=a\0DGX_API_KEYS=a\0A=DGX_API_KEY=a\0"), None);
     }
 
     #[test]
